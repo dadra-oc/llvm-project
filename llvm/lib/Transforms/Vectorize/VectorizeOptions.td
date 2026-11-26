@@ -339,6 +339,8 @@ defm : BoolField<"vplan-print-in-dot-format", "false",
 // VPlanConstruction.cpp
 defm : BoolField<"enable-early-exit-vectorization-with-speculative-loads", "false",
   "Enable vectorization of read-only early exit loops with uncountable exits and loads not known to be dereferenceable, using @llvm.speculative.load">;
+defm : BoolField<"enable-early-exit-vectorization-with-first-faulting-loads", "false",
+  "Enable vectorization of early exit loops with uncountable exits and loads not known to be dereferenceable, using @llvm.vp.load.ff">;
 
 // VPlanTransforms.cpp
 // TODO: Remove this once the partial reduction intrinsics are no worse than

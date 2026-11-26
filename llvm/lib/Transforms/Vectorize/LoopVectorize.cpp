@@ -2830,6 +2830,9 @@ void LoopVectorizationPlanner::emitInvalidCostRemarks(
             .Case(
                 [](const VPWidenStoreRecipe *R) { return Instruction::Store; })
             .Case([](const VPWidenLoadRecipe *R) { return Instruction::Load; })
+            .Case([](const VPWidenFirstFaultingLoadRecipe *R) {
+              return Instruction::Load;
+            })
             .Case([](const VPWidenStoreEVLRecipe *R) {
               return Instruction::Store;
             })
@@ -2940,6 +2943,7 @@ static bool willGenerateVectors(VPlan &Plan, ElementCount VF,
       case VPRecipeBase::VPInterleaveSC:
       case VPRecipeBase::VPWidenLoadEVLSC:
       case VPRecipeBase::VPWidenLoadSC:
+      case VPRecipeBase::VPWidenFirstFaultingLoadSC:
       case VPRecipeBase::VPWidenStoreEVLSC:
       case VPRecipeBase::VPWidenStoreSC:
         break;
@@ -6300,6 +6304,24 @@ LoopVectorizationPlanner::tryToBuildVPlan1(LoopVectorizationCostModel &PlanCM) {
       return nullptr;
     }
 
+    // TODO: Support tail folding with fault-only-first loads.
+    bool HasFaultOnlyFirstMasks = any_of(
+        VPBlockUtils::blocksOnly<VPBasicBlock>(
+            vp_depth_first_shallow(VPlan0->getEntry())),
+        [](VPBasicBlock *VPBB) {
+          return any_of(*VPBB, [](VPRecipeBase &R) {
+            auto *VPI = dyn_cast<VPInstruction>(&R);
+            return VPI && VPI->getOpcode() == VPInstruction::FaultOnlyFirstMask;
+          });
+        });
+    if (HasFaultOnlyFirstMasks && PlanCM.foldTailByMasking() &&
+        !PlanCM.tryToDisableTailFolding()) {
+      reportVectorizationFailure(
+          "Cannot fold tail by masking with fault-only-first loads",
+          "FirstFaultingLoadCannotFoldTail", ORE, OrigLoop);
+      return nullptr;
+    }
+
     // Exiting in the scalar loop requires a scalar epilogue for now.
     if (EEStyle == UncountableExitStyle::MaskedHandleExitInScalarLoop &&
         PlanCM.foldTailByMasking() && !PlanCM.tryToDisableTailFolding()) {
@@ -6345,6 +6367,8 @@ void LoopVectorizationPlanner::buildVPlans(VPlan &VPlan1, ElementCount MinVF,
     RUN_VPLAN_PASS(VPlanTransforms::truncateToMinimalBitwidths, *Plan,
                    Config.getMinimalBitwidths());
     RUN_VPLAN_PASS(VPlanTransforms::optimize, *Plan);
+    if (!RUN_VPLAN_PASS(VPlanTransforms::addFirstFaultingLoadsStep, *Plan))
+      continue;
     // TODO: try to put addExplicitVectorLength close to addActiveLaneMask
     if (PlanCM.foldTailWithEVL()) {
       RUN_VPLAN_PASS(VPlanTransforms::addExplicitVectorLength, *Plan,
@@ -6390,6 +6414,19 @@ LoopVectorizationPlanner::tryToBuildVPlan(VPlanPtr Plan, VFRange &Range,
   if (auto *Oracle = vputils::findSpeculativeLoadOracle(*Plan)) {
     auto IsLegal = [&](ElementCount VF) {
       return all_of(Oracle->users(), [&](VPUser *U) {
+        // Loads to be widened to fault-only-first loads only use the oracle to
+        // limit the lanes they access, and need no runtime check. For the
+        // scalar VF they stay regular loads.
+        auto *FFMask = dyn_cast<VPInstruction>(U);
+        if (FFMask &&
+            FFMask->getOpcode() == VPInstruction::FaultOnlyFirstMask) {
+          auto *LI =
+              cast<LoadInst>(FFMask->getOperand(0)->getUnderlyingValue());
+          return VF.isScalar() ||
+                 TTI.isLegalFirstFaultLoad(toVectorTy(LI->getType(), VF),
+                                           LI->getAlign(),
+                                           LI->getPointerAddressSpace());
+        }
         auto *R = cast<VPWidenIntrinsicRecipe>(U);
         return TTI.isLegalSpeculativeLoad(
             toVectorTy(R->getScalarType(), VF),
@@ -6503,13 +6540,13 @@ LoopVectorizationPlanner::tryToBuildVPlan(VPlanPtr Plan, VFRange &Range,
     // All types but VPInstructions are already widened and don't need extra
     // processing. We process VPInstructions below.
     assert(
-        all_of(
-            make_range(VPBB->getFirstNonPhi(), VPBB->end()),
-            IsaPred<VPWidenCanonicalIVRecipe, VPBlendRecipe, VPReductionRecipe,
-                    VPReplicateRecipe, VPWidenLoadRecipe, VPWidenStoreRecipe,
-                    VPWidenCallRecipe, VPWidenIntrinsicRecipe,
-                    VPVectorPointerRecipe, VPVectorEndPointerRecipe,
-                    VPHistogramRecipe, VPInstruction>) &&
+        all_of(make_range(VPBB->getFirstNonPhi(), VPBB->end()),
+               IsaPred<VPWidenCanonicalIVRecipe, VPBlendRecipe,
+                       VPReductionRecipe, VPReplicateRecipe, VPWidenLoadRecipe,
+                       VPWidenFirstFaultingLoadRecipe, VPWidenStoreRecipe,
+                       VPWidenCallRecipe, VPWidenIntrinsicRecipe,
+                       VPVectorPointerRecipe, VPVectorEndPointerRecipe,
+                       VPHistogramRecipe, VPInstruction>) &&
         "Unexpected recipe");
     for (VPInstruction &VPI :
          make_early_inc_range(make_isa_range<VPInstruction>(*VPBB))) {
@@ -6560,6 +6597,10 @@ LoopVectorizationPlanner::tryToBuildVPlan(VPlanPtr Plan, VFRange &Range,
                  *OrigLoop);
   RUN_VPLAN_PASS(VPlanTransforms::optimizeInductionLiveOutUsers, *Plan, PSE,
                  OrigLoop);
+
+  if (!RUN_VPLAN_PASS(VPlanTransforms::handleFirstFaultingLoads, *Plan,
+                      Range.Start.isScalar()))
+    return nullptr;
 
   // Apply mandatory transformation to handle reductions with multiple in-loop
   // uses if possible, bail out otherwise.

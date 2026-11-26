@@ -1369,6 +1369,7 @@ buildOraclePlan(VPlan &Plan, uint64_t AccessSize) {
 bool VPlanTransforms::replaceUnsafeLoadsWithSpeculative(
     VPlan &Plan, Loop *TheLoop, PredicatedScalarEvolution &PSE,
     DominatorTree &DT, AssumptionCache *AC) {
+  const VectorizeOptions &Opts = getVectorizeOptions(*TheLoop);
   ScalarEvolution &SE = *PSE.getSE();
   const DataLayout &DL = TheLoop->getHeader()->getDataLayout();
   auto [HeaderVPBB, LatchVPBB] = VPBlockUtils::getPlainCFGHeaderAndLatch(Plan);
@@ -1414,8 +1415,8 @@ bool VPlanTransforms::replaceUnsafeLoadsWithSpeculative(
                                             TheLoop, SE, DT, AC, &Preds))
         continue;
 
-      if (!getVectorizeOptions(*TheLoop)
-               .enable_early_exit_vectorization_with_speculative_loads)
+      if (!Opts.enable_early_exit_vectorization_with_first_faulting_loads &&
+          !Opts.enable_early_exit_vectorization_with_speculative_loads)
         return false;
       // The oracle may not dereference null, e.g. via embedded null constants.
       if (NullPointerIsDefined(Load->getFunction(),
@@ -1482,6 +1483,34 @@ bool VPlanTransforms::replaceUnsafeLoadsWithSpeculative(
   auto [OraclePlan, Args] = buildOraclePlan(Plan, AccessSize);
   auto *Oracle = new VPSpeculativeLoadOracleRecipe(std::move(OraclePlan));
   cast<VPBasicBlock>(HeaderVPBB->getPredecessors()[0])->appendRecipe(Oracle);
+
+  if (Opts.enable_early_exit_vectorization_with_first_faulting_loads) {
+    // Keep the loads, to be widened to fault-only-first loads. Each one gets a
+    // mask of the lanes it loads, which also carries the oracle.
+    SmallVector<VPValue *> MaskOps = {nullptr, Oracle};
+    append_range(MaskOps, Args);
+    VPValue *FFMask = nullptr;
+    for (VPInstruction *VPI : UnsafeLoads) {
+      MaskOps[0] = VPI;
+      FFMask = VPBuilder::getToInsertAfter(VPI).createNaryOp(
+          VPInstruction::FaultOnlyFirstMask, MaskOps, VPI->getDebugLoc(),
+          "ff.mask");
+    }
+    // Only take the early exit on lanes loaded by all fault-only-first loads.
+    // The loads dominate the exit, and the mask of the last one is active on
+    // exactly those lanes.
+    // TODO: Branch on the masks instead, so the predicator masks everything
+    // after the loads.
+    auto *Term = cast<VPInstruction>(EarlyExitingVPBB->getTerminator());
+    VPBuilder Builder(Term);
+    VPValue *Cond = Term->getOperand(0);
+    bool ExitsOnTrue =
+        EarlyExits.front().second == Term->getParent()->getSuccessors()[0];
+    Term->setOperand(0, ExitsOnTrue ? Builder.createLogicalAnd(FFMask, Cond)
+                                    : Builder.createLogicalOr(
+                                          Builder.createNot(FFMask), Cond));
+    return true;
+  }
 
   for (VPInstruction *VPI : UnsafeLoads) {
     SmallVector<VPValue *> Ops = {VPI->getOperand(0),
@@ -1914,7 +1943,9 @@ void VPlanTransforms::attachSpeculativeLoadChecks(
     VPlan &Plan, ElementCount VF, PredicatedScalarEvolution &PSE, Loop *TheLoop,
     bool AddBranchWeights) {
   auto *Oracle = vputils::findSpeculativeLoadOracle(Plan);
-  if (!Oracle)
+  // Fault-only-first loads only use the oracle to limit the lanes they access,
+  // and need no runtime check.
+  if (!Oracle || none_of(Oracle->users(), IsaPred<VPWidenIntrinsicRecipe>))
     return;
 
   VPBasicBlock *CheckBlockVPBB = Plan.createVPBasicBlock("spec.load.check");
@@ -1924,7 +1955,9 @@ void VPlanTransforms::attachSpeculativeLoadChecks(
   const DataLayout &DL = Plan.getDataLayout();
   VPValue *AllChecksPassed = Plan.getTrue();
   for (VPUser *U : Oracle->users()) {
-    auto *R = cast<VPWidenIntrinsicRecipe>(U);
+    auto *R = dyn_cast<VPWidenIntrinsicRecipe>(U);
+    if (!R)
+      continue;
     VPValue *SizeVal = Builder.createElementCount(
         I64Ty, VF * DL.getTypeStoreSize(R->getScalarType()).getFixedValue());
     auto *PtrAR = cast<SCEVAddRecExpr>(

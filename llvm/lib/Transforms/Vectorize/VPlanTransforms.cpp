@@ -6075,8 +6075,10 @@ void VPlanTransforms::makeMemOpWideningDecisions(VPlan &Plan, VFRange &Range,
 
   auto ReplaceWith = [&](VPInstruction *VPI, VPRecipeBase *New) {
     assert(New->getParent() && "New recipe must have been inserted");
-    if (VPI->getOpcode() == Instruction::Load)
-      VPI->replaceAllUsesWith(New->getVPSingleValue());
+    if (VPI->getOpcode() == Instruction::Load) {
+      auto *FF = dyn_cast<VPWidenFirstFaultingLoadRecipe>(New);
+      VPI->replaceAllUsesWith(FF ? FF->getResult() : New->getVPSingleValue());
+    }
     VPI->eraseFromParent();
 
     // VPI has been processed.
@@ -6166,6 +6168,24 @@ void VPlanTransforms::makeMemOpWideningDecisions(VPlan &Plan, VFRange &Range,
         if (Stride != 1 && Stride != -1)
           return false;
         bool Reverse = Stride == -1;
+
+        // A potentially faulting load is widened to a fault-only-first load,
+        // carrying the oracle from its FaultOnlyFirstMask. It may still fault
+        // on its first lane if it is masked on, so it must only be masked on if
+        // the scalar loop also accesses it.
+        if (VPInstruction *FFMask =
+                IsLoad ? vputils::getFaultOnlyFirstMask(VPI) : nullptr) {
+          assert(!Reverse && "Only forward consecutive loads may fault");
+          VPBuilder Builder(VPI);
+          VPSingleDefRecipe *VectorPtr = Builder.createConsecutiveVectorPointer(
+              Ptr, ScalarTy, /*Reverse=*/false, VPI->getDebugLoc());
+          auto *FFLoad = new VPWidenFirstFaultingLoadRecipe(
+              *cast<LoadInst>(I), VectorPtr,
+              to_vector(drop_begin(FFMask->operands())), VPI->getMask(),
+              /*Consecutive=*/true, *VPI, VPI->getDebugLoc());
+          Builder.insert(FFLoad);
+          return ReplaceWith(VPI, FFLoad);
+        }
 
         // A predicated access can only be widened (rather than scalarized) if
         // the target supports a masked load/store for it.
@@ -6802,4 +6822,211 @@ VPValue *VPlanTransforms::addVariableStep(VPlan &Plan, VPValue *Step) {
   LoopRegion->getCanonicalIV()->replaceUsesWithIf(CurrentIteration,
                                                   not_equal_to(CanIVInc));
   return StepAsIdx;
+}
+
+/// Create the number of lanes loaded by \p FFLoad as \p Ty after it, and
+/// update \p Step, the number of lanes processed by an iteration of the vector
+/// loop, to the minimum of it and the previous \p Step, reusing them if they
+/// already exist.
+static VPValue *addFirstFaultingCount(VPWidenFirstFaultingLoadRecipe *FFLoad,
+                                      Type *Ty, VPValue *&Step) {
+  VPBuilder Builder = VPBuilder::getToInsertAfter(FFLoad);
+  VPValue *Count = nullptr;
+  for (VPUser *U : FFLoad->getCount()->users())
+    if (auto *Cast = dyn_cast<VPInstruction>(U);
+        Cast && Instruction::isCast(Cast->getOpcode()) &&
+        Cast->getScalarType() == Ty) {
+      Count = Cast;
+      break;
+    }
+  if (!Count)
+    Count = Builder.createScalarZExtOrTrunc(FFLoad->getCount(), Ty,
+                                            FFLoad->getDebugLoc());
+  if (!Step) {
+    Step = Count;
+    return Count;
+  }
+  // Reuse the minimum if it was already computed.
+  for (VPUser *U : Count->users())
+    if (match(cast<VPRecipeBase>(U),
+              m_Select(m_SpecificICmp(CmpInst::ICMP_ULT, m_Specific(Count),
+                                      m_Specific(Step)),
+                       m_Specific(Count), m_Specific(Step)))) {
+      Step = cast<VPRecipeBase>(U)->getVPSingleValue();
+      return Count;
+    }
+  Builder.setInsertPoint(
+      cast<VPRecipeBase>(Count->getDefiningRecipe())->getNextNode());
+  Step = Builder.createSelect(
+      Builder.createICmp(CmpInst::ICMP_ULT, Count, Step), Count, Step);
+  return Count;
+}
+
+bool VPlanTransforms::handleFirstFaultingLoads(VPlan &Plan, bool IsScalarVF) {
+  VPRegionBlock *LoopRegion = Plan.getVectorLoopRegion();
+  if (!LoopRegion)
+    return true;
+  Type *CanIVTy = LoopRegion->getCanonicalIVType();
+  VPValue *Zero = Plan.getZero(CanIVTy);
+
+  // Lower each FaultOnlyFirstMask to an active lane mask over the lanes loaded
+  // by its fault-only-first load and the ones dominating it. VPlanPredicator
+  // already applied it to everything that depends on the load. A block is
+  // visited before the blocks it dominates, so each load is visited before its
+  // masks and the loads it dominates.
+  VPValue *Step = nullptr;
+  DenseMap<VPRecipeBase *, VPValue *> LoadedMasks;
+  SmallPtrSet<VPValue *, 4> FFMasks;
+  VPValue *StepMask = nullptr;
+  SmallVector<VPInstruction *> AnyOfs;
+  SmallVector<VPRecipeBase *> ToErase;
+  for (VPBasicBlock *VPBB : VPBlockUtils::blocksOnly<VPBasicBlock>(
+           vp_depth_first_deep(LoopRegion->getEntry()))) {
+    for (VPRecipeBase &R : make_early_inc_range(*VPBB)) {
+      if (auto *FFLoad = dyn_cast<VPWidenFirstFaultingLoadRecipe>(&R)) {
+        addFirstFaultingCount(FFLoad, CanIVTy, Step);
+        StepMask =
+            VPBuilder::getToInsertAfter(Step->getDefiningRecipe())
+                .createNaryOp(VPInstruction::ActiveLaneMask, {Zero, Step},
+                              FFLoad->getDebugLoc(), "ff.mask");
+        LoadedMasks[FFLoad] = StepMask;
+        FFMasks.insert(StepMask);
+        continue;
+      }
+      if (match(&R, m_AnyOf(m_VPValue()))) {
+        AnyOfs.push_back(cast<VPInstruction>(&R));
+        continue;
+      }
+      if (!match(&R, m_VPInstruction<VPInstruction::FaultOnlyFirstMask>()))
+        continue;
+      auto *FFMask = cast<VPInstruction>(&R);
+      VPValue *LoadedMask =
+          LoadedMasks.lookup(FFMask->getOperand(0)->getDefiningRecipe());
+      if (!LoadedMask) {
+        // The load was not widened. For the scalar VF it executes like in the
+        // scalar loop, so all its lanes are loaded. Otherwise, scalarizing it
+        // would speculatively access lanes the scalar loop may not access.
+        if (!IsScalarVF)
+          return false;
+        FFMask->replaceAllUsesWith(Plan.getTrue());
+        FFMask->eraseFromParent();
+        continue;
+      }
+      // The masks are active on a prefix of the lanes, so LoadedMask implies
+      // the masks lowered before it. Their combination by VPlanPredicator,
+      // (logical-and ff.mask, FFMask), is LoadedMask.
+      for (VPUser *U : FFMask->users()) {
+        auto *And = cast<VPRecipeBase>(U);
+        VPValue *Other;
+        if (!match(And, m_c_LogicalAnd(m_Specific(FFMask), m_VPValue(Other))) ||
+            !FFMasks.contains(Other))
+          continue;
+        And->getVPSingleValue()->replaceAllUsesWith(LoadedMask);
+        ToErase.push_back(And);
+      }
+      FFMask->replaceAllUsesWith(LoadedMask);
+      FFMask->eraseFromParent();
+    }
+  }
+  for (VPRecipeBase *And : ToErase)
+    And->eraseFromParent();
+  if (!Step)
+    return true;
+
+  // Only take an early exit on lanes loaded by all fault-only-first loads. The
+  // mask of the last one is active on exactly those lanes, and VPlanPredicator
+  // already applied it to exit conditions after that load.
+  auto IsMaskedBy = [](VPValue *V, VPValue *Mask) {
+    auto IsMasked = [Mask](VPValue *V) {
+      return V == Mask ||
+             match(V, m_c_LogicalAnd(m_Specific(Mask), m_VPValue()));
+    };
+    match(V, m_Freeze(m_VPValue(V)));
+    if (IsMasked(V))
+      return true;
+    // A blend created by VPlanPredicator for the exit conditions is false on
+    // all lanes that don't select a value masked by Mask.
+    auto *Blend = dyn_cast_or_null<VPBlendRecipe>(V->getDefiningRecipe());
+    if (!Blend || Blend->isNormalized())
+      return false;
+    return all_of(seq(Blend->getNumIncomingValues()), [&](unsigned I) {
+      return match(Blend->getIncomingValue(I), m_False()) ||
+             IsMasked(Blend->getMask(I));
+    });
+  };
+  for (VPInstruction *AnyOf : AnyOfs) {
+    VPValue *ExitConds = AnyOf->getOperand(0);
+    if (IsMaskedBy(ExitConds, StepMask))
+      continue;
+    auto *Processed = cast<VPInstruction>(VPBuilder(AnyOf).createLogicalAnd(
+        StepMask, ExitConds, AnyOf->getDebugLoc()));
+    ExitConds->replaceUsesWithIf(
+        Processed, [Processed](VPUser *U) { return U != Processed; });
+  }
+  return true;
+}
+
+bool VPlanTransforms::addFirstFaultingLoadsStep(VPlan &Plan) {
+  VPRegionBlock *LoopRegion = Plan.getVectorLoopRegion();
+  if (!LoopRegion)
+    return true;
+  Type *CanIVTy = LoopRegion->getCanonicalIVType();
+
+  // Since lanes after a fault are not loaded, the vector loop only steps by the
+  // minimum of the lanes loaded by the fault-only-first loads.
+  VPValue *Step = nullptr;
+  for (VPBasicBlock *VPBB : VPBlockUtils::blocksOnly<VPBasicBlock>(
+           vp_depth_first_deep(LoopRegion->getEntry())))
+    for (VPRecipeBase &R : make_early_inc_range(*VPBB))
+      if (auto *FFLoad = dyn_cast<VPWidenFirstFaultingLoadRecipe>(&R))
+        addFirstFaultingCount(FFLoad, CanIVTy, Step);
+  if (!Step)
+    return true;
+
+  addVariableStep(Plan, Step);
+  auto *CurrentIteration = cast<VPCurrentIterationPHIRecipe>(
+      &LoopRegion->getEntryBasicBlock()->front());
+  VPValue *NextIter = CurrentIteration->getBackedgeValue();
+
+  // The vector loop may process fewer than VF lanes in any iteration, so it
+  // can only run another iteration if VF lanes still fit in the trip count.
+  auto *Latch = LoopRegion->getExitingBasicBlock();
+  auto *LatchTerm = cast<VPInstruction>(Latch->getTerminator());
+  assert(LatchTerm->getOpcode() == VPInstruction::BranchOnTwoConds &&
+         "Expected an uncountable early exit latch");
+  VPBuilder Builder(LatchTerm);
+  VPValue *NextPlusVF = Builder.createAdd(NextIter, &Plan.getVF());
+  LatchTerm->setOperand(1, Builder.createICmp(CmpInst::ICMP_UGE, NextPlusVF,
+                                              Plan.getTripCount()));
+
+  // Since the vector loop may have run fewer scalar iterations due to a fault,
+  // it may not have run vector trip count iterations, so we need to update the
+  // iteration at which it actually finished.
+  VPBasicBlock *MiddleVPBB = Plan.getMiddleBlock();
+  auto *VectorPH = cast<VPBasicBlock>(LoopRegion->getSinglePredecessor());
+  SmallPtrSet<VPValue *, 8> DependsOnVTC = {&Plan.getVectorTripCount()};
+  SmallVector<VPRecipeBase *> ToSink;
+  for (VPRecipeBase &R : *VectorPH) {
+    if (none_of(R.operands(),
+                [&](VPValue *Op) { return DependsOnVTC.contains(Op); }))
+      continue;
+    // Values used in the loop can't depend on where the loop stops.
+    for (VPValue *Def : R.definedValues()) {
+      if (any_of(Def->users(), [LoopRegion](VPUser *U) {
+            return cast<VPRecipeBase>(U)->getRegion() == LoopRegion;
+          }))
+        return false;
+      DependsOnVTC.insert(Def);
+    }
+    ToSink.push_back(&R);
+  }
+  auto InsertPt = MiddleVPBB->getFirstNonPhi();
+  for (VPRecipeBase *R : ToSink)
+    R->moveBefore(InsertPt);
+  Plan.getVectorTripCount().replaceUsesWithIf(
+      NextIter, [LoopRegion](VPUser *U) {
+        return cast<VPRecipeBase>(U)->getRegion() != LoopRegion;
+      });
+  removeDeadRecipes(Plan);
+  return true;
 }

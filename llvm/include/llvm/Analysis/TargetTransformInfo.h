@@ -963,6 +963,12 @@ public:
   LLVM_ABI bool isLegalSpeculativeLoad(Type *DataType,
                                        unsigned AddressSpace) const;
 
+  /// Return true if the target supports fault-only-first loads of
+  /// \p DataType, i.e. @llvm.vp.load.ff, with alignment \p Alignment from
+  /// address space \p AddressSpace.
+  LLVM_ABI bool isLegalFirstFaultLoad(Type *DataType, Align Alignment,
+                                      unsigned AddressSpace) const;
+
   /// Return true if the target supports nontemporal store.
   LLVM_ABI bool isLegalNTStore(Type *DataType, Align Alignment) const;
   /// Return true if the target supports nontemporal load.

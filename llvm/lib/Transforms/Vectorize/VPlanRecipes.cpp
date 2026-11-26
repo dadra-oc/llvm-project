@@ -118,6 +118,7 @@ bool VPRecipeBase::mayWriteToMemory() const {
   case VPExpandSCEVSC:
   case VPSpeculativeLoadOracleSC:
   case VPConditionalInductionPHISC:
+  case VPWidenFirstFaultingLoadSC:
     return false;
   case VPBlendSC:
   case VPReductionEVLSC:
@@ -158,6 +159,7 @@ bool VPRecipeBase::mayReadFromMemory() const {
   }
   case VPWidenLoadEVLSC:
   case VPWidenLoadSC:
+  case VPWidenFirstFaultingLoadSC:
     return true;
   case VPReplicateSC:
     return cast<Instruction>(getVPSingleValue()->getUnderlyingValue())
@@ -222,6 +224,7 @@ bool VPRecipeBase::mayHaveSideEffects() const {
   case VPExpandSCEVSC:
   case VPSpeculativeLoadOracleSC:
   case VPConditionalInductionPHISC:
+  case VPWidenFirstFaultingLoadSC:
     return false;
   case VPInstructionSC: {
     auto *VPI = cast<VPInstruction>(this);
@@ -552,6 +555,8 @@ Type *llvm::computeScalarTypeForInstruction(unsigned Opcode,
   case VPInstruction::MaskedCond:
     assert(Op0Ty->isIntegerTy(1) && "expected bool operand");
     return IntegerType::get(Ctx, 1);
+  case VPInstruction::FaultOnlyFirstMask:
+    return IntegerType::get(Ctx, 1);
   case VPInstruction::LogicalAnd:
   case VPInstruction::LogicalOr:
     assert(Op0Ty->isIntegerTy(1) && "expected bool operand");
@@ -742,6 +747,7 @@ unsigned VPInstruction::getNumOperandsForOpcode() const {
   case VPInstruction::ExtractLane:
   case VPInstruction::ExtractLastActive:
   case VPInstruction::ConcatVectors:
+  case VPInstruction::FaultOnlyFirstMask:
     // Cannot determine the number of operands from the opcode.
     return -1u;
   }
@@ -1269,6 +1275,8 @@ Value *VPInstruction::generate(VPTransformState &State,
   }
   case VPInstruction::MaskedCond:
     llvm_unreachable("Should have been lowered in VPlanPredicator");
+  case VPInstruction::FaultOnlyFirstMask:
+    llvm_unreachable("Should have been lowered by handleFirstFaultingLoads");
   default:
     llvm_unreachable("Unsupported opcode for instruction");
   }
@@ -1835,6 +1843,7 @@ bool VPInstruction::opcodeMayReadOrWriteFromMemory() const {
   case VPInstruction::FirstOrderRecurrenceSplice:
   case VPInstruction::LogicalAnd:
   case VPInstruction::LogicalOr:
+  case VPInstruction::FaultOnlyFirstMask:
   case VPInstruction::MaskedCond:
   case VPInstruction::Not:
   case VPInstruction::PtrAdd:
@@ -1984,6 +1993,9 @@ void VPInstruction::printRecipe(raw_ostream &O, const Twine &Indent,
     break;
   case VPInstruction::MaskedCond:
     O << "masked-cond";
+    break;
+  case VPInstruction::FaultOnlyFirstMask:
+    O << "fault-only-first-mask";
     break;
   case VPInstruction::ExtractLane:
     O << "extract-lane";
@@ -4659,6 +4671,11 @@ void VPPredInstPHIRecipe::printRecipe(raw_ostream &O, const Twine &Indent,
 #endif
 
 VPRecipeBase *VPWidenLoadRecipe::getAsRecipe() { return this; }
+
+VPRecipeBase *VPWidenFirstFaultingLoadRecipe::getAsRecipe() { return this; }
+const VPRecipeBase *VPWidenFirstFaultingLoadRecipe::getAsRecipe() const {
+  return this;
+}
 const VPRecipeBase *VPWidenLoadRecipe::getAsRecipe() const { return this; }
 
 VPRecipeBase *VPWidenLoadEVLRecipe::getAsRecipe() { return this; }
@@ -4755,6 +4772,59 @@ void VPWidenLoadRecipe::printRecipe(raw_ostream &O, const Twine &Indent,
   O << " = load ";
   printOperands(O, SlotTracker);
   O << ", align " << getAlign().value();
+}
+#endif
+
+InstructionCost
+VPWidenFirstFaultingLoadRecipe::computeCost(ElementCount VF,
+                                            VPCostContext &Ctx) const {
+  assert(isConsecutive() &&
+         "Only consecutive loads are widened to fault-only-first loads");
+  Type *Ty = toVectorTy(getResult()->getScalarType(), VF);
+  unsigned AS =
+      cast<PointerType>(getAddr()->getScalarType())->getAddressSpace();
+  return Ctx.TTI.getMemIntrinsicInstrCost(
+      MemIntrinsicCostAttributes(Intrinsic::vp_load_ff, Ty, Alignment, AS),
+      Ctx.CostKind);
+}
+
+void VPWidenFirstFaultingLoadRecipe::execute(VPTransformState &State) {
+  auto &Builder = State.Builder;
+  auto *DataTy = VectorType::get(getResult()->getScalarType(), State.VF);
+  Value *Addr = State.get(getAddr(), /*IsScalar=*/true);
+  Value *Mask = getMask() ? State.get(getMask())
+                          : Builder.getAllOnesMask(DataTy->getElementCount());
+  Value *EVL = getRuntimeVF(Builder, Builder.getInt32Ty(), State.VF);
+
+  // The oracle limits the lanes considered accessed to the ones the scalar
+  // loop accesses.
+  SmallVector<Value *> Args = {Addr, Mask, EVL};
+  for (VPValue *Op : getOracleOperands())
+    Args.push_back(State.get(Op, VPLane(0)));
+
+  Function *FFDecl = Intrinsic::getOrInsertDeclaration(
+      State.CFG.PrevBB->getModule(), Intrinsic::vp_load_ff,
+      {DataTy, Addr->getType()});
+  CallInst *FFLoad = Builder.CreateCall(FFDecl, Args, "wide.load.ff");
+  FFLoad->addParamAttr(
+      0, Attribute::getWithAlignment(FFLoad->getContext(), Alignment));
+  applyMetadata(*FFLoad);
+  State.set(getResult(),
+            Builder.CreateExtractValue(FFLoad, 0, "wide.load.ff.val"));
+  State.set(getCount(),
+            Builder.CreateExtractValue(FFLoad, 1, "wide.load.ff.count"),
+            /*IsScalar=*/true);
+}
+
+#if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
+void VPWidenFirstFaultingLoadRecipe::printRecipe(
+    raw_ostream &O, const Twine &Indent, VPSlotTracker &SlotTracker) const {
+  O << Indent << "WIDEN-FF ";
+  getResult()->printAsOperand(O, SlotTracker);
+  O << ", ";
+  getCount()->printAsOperand(O, SlotTracker);
+  O << " = load ";
+  printOperands(O, SlotTracker);
 }
 #endif
 

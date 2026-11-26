@@ -497,6 +497,12 @@ bool TargetTransformInfo::isLegalSpeculativeLoad(Type *DataType,
   return TTIImpl->isLegalSpeculativeLoad(DataType, AddressSpace);
 }
 
+bool TargetTransformInfo::isLegalFirstFaultLoad(Type *DataType,
+                                                Align Alignment,
+                                                unsigned AddressSpace) const {
+  return TTIImpl->isLegalFirstFaultLoad(DataType, Alignment, AddressSpace);
+}
+
 bool TargetTransformInfo::isLegalNTStore(Type *DataType,
                                          Align Alignment) const {
   return TTIImpl->isLegalNTStore(DataType, Alignment);

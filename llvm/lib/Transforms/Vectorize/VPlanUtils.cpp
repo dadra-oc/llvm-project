@@ -495,6 +495,10 @@ bool vputils::isSingleScalar(const VPValue *VPV) {
     return RV == RV->getDefiningRegion()->getCanonicalIV();
   if (isa<VPIRValue, VPSymbolicValue>(VPV))
     return true;
+  // The number of lanes loaded by a fault-only-first load is a scalar.
+  if (auto *FF = dyn_cast_or_null<VPWidenFirstFaultingLoadRecipe>(
+          VPV->getDefiningRecipe()))
+    return VPV == FF->getCount();
 
   if (auto *Rep = dyn_cast<VPReplicateRecipe>(VPV)) {
     const VPRegionBlock *RegionOfR = Rep->getRegion();
@@ -902,6 +906,15 @@ VPInstruction *vputils::findComputeReductionResult(VPReductionPHIRecipe *PhiR) {
   if (!SelR)
     return nullptr;
   return findSingleUser<VPInstruction::ComputeReductionResult>(SelR);
+}
+
+VPInstruction *vputils::getFaultOnlyFirstMask(const VPValue *V) {
+  for (VPUser *U : V->users())
+    if (auto *VPI = dyn_cast<VPInstruction>(U);
+        VPI && VPI->getOpcode() == VPInstruction::FaultOnlyFirstMask &&
+        VPI->getOperand(0) == V)
+      return VPI;
+  return nullptr;
 }
 
 bool vputils::isUsedByLoadStoreAddress(const VPValue *V) {

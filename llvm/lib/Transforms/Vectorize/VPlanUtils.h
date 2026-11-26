@@ -181,6 +181,10 @@ GEPNoWrapFlags getGEPFlagsForPtr(VPValue *Ptr);
 /// store.
 bool isUsedByLoadStoreAddress(const VPValue *V);
 
+/// Returns the VPInstruction::FaultOnlyFirstMask of \p V if \p V is a load
+/// which may fault and must be widened to a fault-only-first load.
+VPInstruction *getFaultOnlyFirstMask(const VPValue *V);
+
 /// Find the ComputeReductionResult recipe for \p PhiR, looking through selects
 /// inserted for predicated reductions or tail folding.
 VPInstruction *findComputeReductionResult(VPReductionPHIRecipe *PhiR);

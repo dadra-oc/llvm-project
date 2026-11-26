@@ -323,6 +323,12 @@ public:
     return isLegalMaskedLoadStore(DataType, Alignment);
   }
 
+  bool isLegalFirstFaultLoad(Type *DataType, Align Alignment,
+                             unsigned /*AddressSpace*/) const override {
+    return TLI->isLegalFirstFaultLoad(TLI->getValueType(DL, DataType),
+                                      Alignment);
+  }
+
   bool isLegalMaskedGatherScatter(Type *DataType, Align Alignment) const {
     if (!ST->hasVInstructions())
       return false;

@@ -436,6 +436,7 @@ public:
     VPWidenMemIntrinsicSC,
     VPWidenLoadEVLSC,
     VPWidenLoadSC,
+    VPWidenFirstFaultingLoadSC,
     VPWidenStoreEVLSC,
     VPWidenStoreSC,
     VPWidenSC,
@@ -643,6 +644,7 @@ public:
     case VPRecipeBase::VPWidenLoadSC:
     case VPRecipeBase::VPConditionalInductionPHISC:
       return true;
+    case VPRecipeBase::VPWidenFirstFaultingLoadSC:
     case VPRecipeBase::VPBranchOnMaskSC:
     case VPRecipeBase::VPInterleaveEVLSC:
     case VPRecipeBase::VPInterleaveSC:
@@ -1446,6 +1448,10 @@ public:
     /// is the value of the last lane of the induction increment (i.e. its
     /// backedge value). Has the wide induction recipe as operand.
     ExitingIVValue,
+    /// Mask of the lanes loaded by a fault-only-first load. Its first operand
+    /// is a potentially faulting load, followed by the speculative-load oracle
+    /// and its arguments.
+    FaultOnlyFirstMask,
     MaskedCond,
     /// Scale the first operand (vector step) by the second operand
     /// (scalar-step).  Casts both operands to the result type if needed.
@@ -4002,6 +4008,79 @@ struct LLVM_ABI_FOR_TEST VPWidenLoadRecipe final : public VPSingleDefRecipe,
     // Widened, consecutive loads operations only demand the first lane of
     // their address.
     return Op == getAddr() && isConsecutive();
+  }
+
+protected:
+  VPRecipeBase *getAsRecipe() override;
+  const VPRecipeBase *getAsRecipe() const override;
+
+#if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
+  /// Print the recipe.
+  void printRecipe(raw_ostream &O, const Twine &Indent,
+                   VPSlotTracker &SlotTracker) const override;
+#endif
+};
+
+/// A recipe for widening a potentially faulting load to a fault-only-first
+/// load. Its operands are the address, the speculative-load oracle and its
+/// arguments, and an optional mask. It defines the loaded value and the number
+/// of loaded lanes.
+struct LLVM_ABI_FOR_TEST VPWidenFirstFaultingLoadRecipe final
+    : public VPRecipeBase,
+      public VPWidenMemoryRecipe {
+  VPWidenFirstFaultingLoadRecipe(LoadInst &Load, VPValue *Addr,
+                                 ArrayRef<VPValue *> OracleOps, VPValue *Mask,
+                                 bool Consecutive, const VPIRMetadata &Metadata,
+                                 DebugLoc DL)
+      : VPRecipeBase(VPRecipeBase::VPWidenFirstFaultingLoadSC, {Addr}, DL),
+        VPWidenMemoryRecipe(Load, Load.getAlign(), Consecutive, Metadata) {
+    for (VPValue *Op : OracleOps)
+      addOperand(Op);
+    setMask(Mask);
+    new VPMultiDefValue(this, /*UV=*/nullptr, Load.getType());
+    new VPMultiDefValue(this, /*UV=*/nullptr,
+                        Type::getInt32Ty(Load.getContext()));
+  }
+
+  VPWidenFirstFaultingLoadRecipe *clone() override {
+    return new VPWidenFirstFaultingLoadRecipe(
+        cast<LoadInst>(Ingredient), getAddr(), getOracleOperands(), getMask(),
+        Consecutive, *this, getDebugLoc());
+  }
+
+  VP_CLASSOF_IMPL(VPRecipeBase::VPWidenFirstFaultingLoadSC);
+
+  /// Returns the loaded value.
+  VPValue *getResult() const {
+    return const_cast<VPWidenFirstFaultingLoadRecipe *>(this)->getVPValue(0);
+  }
+
+  /// Returns the number of loaded lanes.
+  VPValue *getCount() const {
+    return const_cast<VPWidenFirstFaultingLoadRecipe *>(this)->getVPValue(1);
+  }
+
+  /// Returns the oracle followed by its arguments, if any.
+  ArrayRef<VPValue *> getOracleOperands() const {
+    return ArrayRef<VPValue *>(op_begin(), op_end())
+        .drop_front()
+        .drop_back(isMasked() ? 1 : 0);
+  }
+
+  void execute(VPTransformState &State) override;
+
+  /// Return the cost of the vp.load.ff intrinsic. This will be invalid for
+  /// unsupported targets.
+  InstructionCost computeCost(ElementCount VF,
+                              VPCostContext &Ctx) const override;
+
+  /// Returns true if the recipe only uses the first lane of operand \p Op.
+  bool usesFirstLaneOnly(const VPValue *Op) const override {
+    assert(is_contained(operands(), Op) &&
+           "Op must be an operand of the recipe");
+    // The oracle and its arguments are scalars, and consecutive loads only
+    // demand the first lane of their address.
+    return Op != getMask() && (Op != getAddr() || isConsecutive());
   }
 
 protected:

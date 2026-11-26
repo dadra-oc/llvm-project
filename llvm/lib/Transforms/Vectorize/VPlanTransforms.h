@@ -404,10 +404,22 @@ struct VPlanTransforms {
   /// increment; the returned step has the canonical IV type.
   static VPValue *addVariableStep(VPlan &Plan, VPValue *Step);
 
+  /// Lower the VPInstruction::FaultOnlyFirstMask of each fault-only-first load
+  /// to the lanes it loaded, and only take early exits on lanes loaded by all
+  /// of them. Returns false if a potentially faulting load was not widened.
+  static bool handleFirstFaultingLoads(VPlan &Plan, bool IsScalarVF);
+
+  /// Step the vector loop by the minimum of the lanes loaded by the
+  /// fault-only-first loads. Returns false if it cannot be done.
+  static bool addFirstFaultingLoadsStep(VPlan &Plan);
+
   /// Replace loads that may fault with @llvm.speculative.load, backed by an
   /// oracle plan replaying \p Plan's exit conditions. Must run before the early
   /// exits are flattened. Returns false if a load cannot be replaced, or if any
-  /// load may fault and speculative loads are not enabled.
+  /// load may fault and speculative loads are not enabled. If fault-only-first
+  /// loads are enabled, the loads are kept instead, to be widened to
+  /// fault-only-first loads, each followed by a
+  /// VPInstruction::FaultOnlyFirstMask holding the oracle.
   static bool replaceUnsafeLoadsWithSpeculative(VPlan &Plan, Loop *TheLoop,
                                                 PredicatedScalarEvolution &PSE,
                                                 DominatorTree &DT,
