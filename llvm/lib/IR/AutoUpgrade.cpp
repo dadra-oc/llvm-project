@@ -2444,6 +2444,15 @@ static bool upgradeIntrinsicFunction1(Function *F, Function *&NewFn,
     }
     if (shouldUpgradeVPIntrinsic(Name))
       return true;
+    // llvm.vp.load.ff became variadic to take an optional oracle.
+    if (Name.starts_with("vp.load.ff") && !F->isVarArg()) {
+      rename(F);
+      NewFn = Intrinsic::getOrInsertDeclaration(
+          F->getParent(), Intrinsic::vp_load_ff,
+          {F->getReturnType()->getStructElementType(0),
+           F->getArg(0)->getType()});
+      return true;
+    }
     break;
   }
 
@@ -6176,6 +6185,23 @@ void llvm::UpgradeIntrinsicCall(CallBase *CI, Function *NewFn) {
     CI->replaceAllUsesWith(NewCall);
     CI->eraseFromParent();
     return;
+
+  case Intrinsic::vp_load_ff: {
+    // Upgrade from the non-variadic declaration.
+    if (CI->getFunctionType() == NewFn->getFunctionType()) {
+      DefaultCase();
+      return;
+    }
+    SmallVector<Value *> Args(CI->args());
+    auto *NewCI = Builder.CreateCall(NewFn, Args);
+    NewCI->setAttributes(CI->getAttributes());
+    NewCI->copyMetadata(*CI);
+    NewCall = NewCI;
+    NewCall->takeName(CI);
+    CI->replaceAllUsesWith(NewCall);
+    CI->eraseFromParent();
+    return;
+  }
 
   case Intrinsic::var_annotation:
     // Upgrade from versions that lacked the annotation attribute argument.

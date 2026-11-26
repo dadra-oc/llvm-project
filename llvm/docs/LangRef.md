@@ -2764,10 +2764,11 @@ fn -> other_fn -> other_fn ; fn is norecurse
 
 `"oracle-function"`
 :   This attribute indicates that the function is an oracle function of
-    '`llvm.speculative.load`'. A function with this attribute must have local
-    linkage, be non-variadic, return `i64`, be `nounwind`, `nosync`,
-    `willreturn`, and have at most `memory(argmem: read)`. It may only be used
-    as the oracle argument of '`llvm.speculative.load`' calls.
+    '`llvm.speculative.load`' or '`llvm.vp.load.ff`'. A function with this
+    attribute must have local linkage, be non-variadic, return `i64`, be
+    `nounwind`, `nosync`, `willreturn`, and have at most
+    `memory(argmem: read)`. It may only be used as the oracle argument of
+    '`llvm.speculative.load`' or '`llvm.vp.load.ff`' calls.
 
 `speculative_load_hardening`
 :   This attribute indicates that
@@ -23783,10 +23784,20 @@ type as specified by the {ref}`datalayout string<langref_datalayout>`.
 This is an overloaded intrinsic.
 
 ```
-declare {<4 x float>, i32} @llvm.vp.load.ff.v4f32.p0(ptr %ptr, <4 x i1> %mask, i32 %evl)
-declare {<vscale x 2 x i16>, i32} @llvm.vp.load.ff.nxv2i16.p0(ptr %ptr, <vscale x 2 x i1> %mask, i32 %evl)
-declare {<8 x float>, i32} @llvm.vp.load.ff.v8f32.p1(ptr addrspace(1) %ptr, <8 x i1> %mask, i32 %evl)
-declare {<vscale x 1 x i64>, i32} @llvm.vp.load.ff.nxv1i64.p6(ptr addrspace(6) %ptr, <vscale x 1 x i1> %mask, i32 %evl)
+declare {<4 x float>, i32} @llvm.vp.load.ff.v4f32.p0(ptr %ptr, <4 x i1> %mask, i32 %evl, ...)
+declare {<vscale x 2 x i16>, i32} @llvm.vp.load.ff.nxv2i16.p0(ptr %ptr, <vscale x 2 x i1> %mask, i32 %evl, ...)
+declare {<8 x float>, i32} @llvm.vp.load.ff.v8f32.p1(ptr addrspace(1) %ptr, <8 x i1> %mask, i32 %evl, ...)
+declare {<vscale x 1 x i64>, i32} @llvm.vp.load.ff.nxv1i64.p6(ptr addrspace(6) %ptr, <vscale x 1 x i1> %mask, i32 %evl, ...)
+```
+
+The trailing arguments are variadic and optional. When present, they select
+the oracle form.
+
+```llvm
+; Oracle form: the number of accessible bytes is the value returned by
+; @oracle(%n).
+%r = call {<4 x float>, i32} (ptr, <4 x i1>, i32, ...)
+       @llvm.vp.load.ff.v4f32.p0(ptr %ptr, <4 x i1> %mask, i32 %evl, ptr @oracle, i64 %n)
 ```
 
 ##### Overview:
@@ -23804,6 +23815,13 @@ return type and underlying type of the base pointer are the same vector types.
 
 The {ref}`align <attr_align>` parameter attribute can be provided for the first
 argument.
+
+In the **oracle form**, the fourth argument must be a direct reference to a
+non-variadic function returning `i64` that is `nounwind`, `nosync` and
+`willreturn` and may only read memory through its arguments; the remaining
+arguments are forwarded to it, and its return value is the *number of
+accessible bytes*, denoted `N` below. The oracle function must have the
+{ref}`"oracle-function" <attr_speculative_load_oracle>` attribute.
 
 ##### Semantics:
 
@@ -23849,10 +23867,21 @@ the intrinsic called again.
 The default alignment is taken as the ABI alignment of the first return
 type as specified by the {ref}`datalayout string<langref_datalayout>`.
 
+In the oracle form, as in the oracle form of
+{ref}`llvm.speculative.load <int_speculative_load>`, the first `N` bytes
+(offsets `[0, N)`) of the first return value are the stored values read from
+memory, for the masked-on lanes with index less than the second return value.
+All other bytes are `poison`. The `N` accessible bytes must lie within the
+bounds of an allocated object that `ptr` is {ref}`based <pointeraliasing>` on,
+and poison bytes are not considered accessed for the purposes of data races or
+`noalias` constraints. The behavior is undefined if `N` exceeds the size of
+the first return type in bytes.
+
 ##### Examples:
 
 ```text
-%r = call {<8 x i8>, i32} @llvm.vp.load.ff.v8i8.p0(ptr align 2 %ptr, <8 x i1> %mask, i32 %evl)
+%r = call {<8 x i8>, i32} (ptr, <8 x i1>, i32, ...) @llvm.vp.load.ff.v8i8.p0(ptr align 2 %ptr, <8 x i1> %mask, i32 %evl)
+%s = call {<8 x i8>, i32} (ptr, <8 x i1>, i32, ...) @llvm.vp.load.ff.v8i8.p0(ptr align 2 %ptr, <8 x i1> %mask, i32 %evl, ptr @oracle, i64 %iv)
 ```
 
 (int_vp_store)=

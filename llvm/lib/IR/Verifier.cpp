@@ -2948,10 +2948,14 @@ void Verifier::verifyFunctionAttrs(FunctionType *FT, AttributeList Attrs,
     if (M.isMaterialized()) {
       for (const Use &U : F->uses()) {
         auto *II = dyn_cast<IntrinsicInst>(U.getUser());
-        Check(II && II->getIntrinsicID() == Intrinsic::speculative_load &&
-                  II->isArgOperand(&U) && II->getArgOperandNo(&U) == 2,
+        auto IsOracleOperand = [&](Intrinsic::ID ID, unsigned ArgNo) {
+          return II && II->getIntrinsicID() == ID && II->isArgOperand(&U) &&
+                 II->getArgOperandNo(&U) == ArgNo;
+        };
+        Check(IsOracleOperand(Intrinsic::speculative_load, 2) ||
+                  IsOracleOperand(Intrinsic::vp_load_ff, 3),
               "oracle function may only be used as the oracle operand of "
-              "llvm.speculative.load",
+              "llvm.speculative.load or llvm.vp.load.ff",
               V, U.getUser());
       }
     }
@@ -7830,6 +7834,28 @@ void Verifier::visit(DbgVariableRecord &DVR) {
 }
 
 void Verifier::visitVPIntrinsic(VPIntrinsic &VPI) {
+  // Oracle form of llvm.vp.load.ff: (ptr, mask, evl, oracle_fn_ptr, args...)
+  constexpr unsigned NumFixedArgs = 3;
+  if (VPI.getIntrinsicID() == Intrinsic::vp_load_ff &&
+      VPI.arg_size() > NumFixedArgs) {
+    unsigned NumArgs = VPI.arg_size();
+    auto *OracleFn = dyn_cast<Function>(VPI.getArgOperand(NumFixedArgs));
+    Check(OracleFn,
+          "llvm.vp.load.ff fourth argument must be a direct reference to an "
+          "oracle function",
+          &VPI);
+    Check(OracleFn->hasFnAttribute("oracle-function"),
+          "llvm.vp.load.ff oracle function must have the "
+          "\"oracle-function\" attribute",
+          &VPI);
+    FunctionType *FTy = OracleFn->getFunctionType();
+    Check(NumArgs - NumFixedArgs - 1 == FTy->getNumParams(),
+          "llvm.vp.load.ff oracle function argument count mismatch", &VPI);
+    for (auto [ParamTy, Arg] :
+         zip_equal(FTy->params(), drop_begin(VPI.args(), NumFixedArgs + 1)))
+      Check(ParamTy == Arg->getType(),
+            "llvm.vp.load.ff oracle function argument type mismatch", &VPI);
+  }
   switch (VPI.getIntrinsicID()) {
   case Intrinsic::experimental_vp_splice: {
     VectorType *VecTy = cast<VectorType>(VPI.getType());

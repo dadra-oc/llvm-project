@@ -9264,9 +9264,11 @@ void SelectionDAGBuilder::visitVectorPredicationIntrinsic(
   assert(EVLParamVT.isScalarInteger() && EVLParamVT.bitsGE(MVT::i32) &&
          "Unexpected target EVL type");
 
-  // Request operands.
+  // Request operands. Variadic operands, like the oracle of llvm.vp.load.ff,
+  // only describe the semantics and are not lowered.
   SmallVector<SDValue, 7> OpValues;
-  for (unsigned I = 0; I < VPIntrin.arg_size(); ++I) {
+  for (unsigned I = 0, E = VPIntrin.getFunctionType()->getNumParams(); I < E;
+       ++I) {
     auto Op = getValue(VPIntrin.getArgOperand(I));
     if (I == EVLParamPos)
       Op = DAG.getNode(ISD::ZERO_EXTEND, DL, EVLParamVT, Op);
