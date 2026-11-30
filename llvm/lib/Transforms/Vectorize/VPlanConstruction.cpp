@@ -1318,6 +1318,11 @@ buildOraclePlan(VPlan &Plan, uint64_t AccessSize) {
         continue;
       }
       auto *VPI = cast<VPInstruction>(&R);
+      // Stores do not affect the exit conditions, as they may not alias the
+      // loads they depend on in the same vector iteration, so the oracle drops
+      // them.
+      if (VPI->getOpcode() == Instruction::Store)
+        continue;
       VPSingleDefRecipe *NewR =
           is_contained({Instruction::Load, Instruction::GetElementPtr},
                        VPI->getOpcode())
@@ -1368,7 +1373,7 @@ buildOraclePlan(VPlan &Plan, uint64_t AccessSize) {
 
 bool VPlanTransforms::replaceUnsafeLoadsWithSpeculative(
     VPlan &Plan, Loop *TheLoop, PredicatedScalarEvolution &PSE,
-    DominatorTree &DT, AssumptionCache *AC) {
+    DominatorTree &DT, AssumptionCache *AC, bool *HasLoadsAfterExits) {
   const VectorizeOptions &Opts = getVectorizeOptions(*TheLoop);
   ScalarEvolution &SE = *PSE.getSE();
   const DataLayout &DL = TheLoop->getHeader()->getDataLayout();
@@ -1426,6 +1431,22 @@ bool VPlanTransforms::replaceUnsafeLoadsWithSpeculative(
     }
   }
 
+  auto EarlyExits =
+      vputils::getEarlyExits(Plan, VPBlockUtils::getPlainCFGMiddleBlock(Plan));
+  VPDominatorTree VPDT(Plan);
+  if (Opts.enable_early_exit_vectorization_with_first_faulting_loads) {
+    // A load after all early exits only executes on the lanes the scalar loop
+    // executes, so masking it with the lanes before the exits is enough.
+    erase_if(UnsafeLoads, [&](VPInstruction *Load) {
+      if (!all_of(EarlyExits, [&](const auto &Exit) {
+            return VPDT.properlyDominates(Exit.first, Load->getParent());
+          }))
+        return false;
+      *HasLoadsAfterExits = true;
+      return true;
+    });
+  }
+
   if (UnsafeLoads.empty())
     return true;
 
@@ -1447,21 +1468,22 @@ bool VPlanTransforms::replaceUnsafeLoadsWithSpeculative(
       }))
     return Bail("speculative load is not a consecutive access");
 
-  auto EarlyExits =
-      vputils::getEarlyExits(Plan, VPBlockUtils::getPlainCFGMiddleBlock(Plan));
-  if (EarlyExits.size() != 1)
-    return Bail("loop has multiple early exits");
+  // Fault-only-first loads are masked through the CFG with the lanes the
+  // scalar loop executes them on, so they may be conditional.
+  if (!Opts.enable_early_exit_vectorization_with_first_faulting_loads) {
+    if (EarlyExits.size() != 1)
+      return Bail("loop has multiple early exits");
 
-  VPBasicBlock *EarlyExitingVPBB = EarlyExits.front().first;
-  VPDominatorTree VPDT(Plan);
-  for (VPInstruction *VPI : UnsafeLoads)
-    if (!VPDT.dominates(VPI->getParent(), EarlyExitingVPBB) ||
-        !VPDT.dominates(VPI->getParent(), LatchVPBB))
-      return Bail("conditionally executed unsafe load");
+    VPBasicBlock *EarlyExitingVPBB = EarlyExits.front().first;
+    for (VPInstruction *VPI : UnsafeLoads)
+      if (!VPDT.dominates(VPI->getParent(), EarlyExitingVPBB) ||
+          !VPDT.dominates(VPI->getParent(), LatchVPBB))
+        return Bail("conditionally executed unsafe load");
+  }
 
   // TODO: Extend oracle logic to support remaining recipes. Freeze and FP
   // operations may yield different results in the oracle and the vector loop.
-  auto CanReplay = [](const VPRecipeBase &R) {
+  auto CanReplay = [&Opts](const VPRecipeBase &R) {
     if (auto *IV = dyn_cast<VPWidenIntOrFpInductionRecipe>(&R))
       return IV->getScalarType()->isIntegerTy() &&
              isa<VPIRValue>(IV->getStepValue());
@@ -1469,6 +1491,8 @@ bool VPlanTransforms::replaceUnsafeLoadsWithSpeculative(
     if (!VPI || VPI->hasFastMathFlags())
       return false;
     unsigned Opc = VPI->getOpcode();
+    if (Opc == Instruction::Store)
+      return Opts.enable_early_exit_vectorization_with_first_faulting_loads;
     return Instruction::isBinaryOp(Opc) || Instruction::isCast(Opc) ||
            is_contained<unsigned>(
                {Instruction::GetElementPtr, Instruction::ICmp,
@@ -1489,26 +1513,12 @@ bool VPlanTransforms::replaceUnsafeLoadsWithSpeculative(
     // mask of the lanes it loads, which also carries the oracle.
     SmallVector<VPValue *> MaskOps = {nullptr, Oracle};
     append_range(MaskOps, Args);
-    VPValue *FFMask = nullptr;
     for (VPInstruction *VPI : UnsafeLoads) {
       MaskOps[0] = VPI;
-      FFMask = VPBuilder::getToInsertAfter(VPI).createNaryOp(
+      VPBuilder::getToInsertAfter(VPI).createNaryOp(
           VPInstruction::FaultOnlyFirstMask, MaskOps, VPI->getDebugLoc(),
           "ff.mask");
     }
-    // Only take the early exit on lanes loaded by all fault-only-first loads.
-    // The loads dominate the exit, and the mask of the last one is active on
-    // exactly those lanes.
-    // TODO: Branch on the masks instead, so the predicator masks everything
-    // after the loads.
-    auto *Term = cast<VPInstruction>(EarlyExitingVPBB->getTerminator());
-    VPBuilder Builder(Term);
-    VPValue *Cond = Term->getOperand(0);
-    bool ExitsOnTrue =
-        EarlyExits.front().second == Term->getParent()->getSuccessors()[0];
-    Term->setOperand(0, ExitsOnTrue ? Builder.createLogicalAnd(FFMask, Cond)
-                                    : Builder.createLogicalOr(
-                                          Builder.createNot(FFMask), Cond));
     return true;
   }
 

@@ -419,11 +419,13 @@ struct VPlanTransforms {
   /// load may fault and speculative loads are not enabled. If fault-only-first
   /// loads are enabled, the loads are kept instead, to be widened to
   /// fault-only-first loads, each followed by a
-  /// VPInstruction::FaultOnlyFirstMask holding the oracle.
+  /// VPInstruction::FaultOnlyFirstMask holding the oracle. Then loads after all
+  /// early exits are left as regular loads, setting \p HasLoadsAfterExits.
   static bool replaceUnsafeLoadsWithSpeculative(VPlan &Plan, Loop *TheLoop,
                                                 PredicatedScalarEvolution &PSE,
                                                 DominatorTree &DT,
-                                                AssumptionCache *AC);
+                                                AssumptionCache *AC,
+                                                bool *HasLoadsAfterExits);
 
   /// If a single exit has multiple conditions combined together, split them
   /// and create new exiting blocks. Currently limited to a single exit in the

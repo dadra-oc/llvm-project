@@ -3601,9 +3601,12 @@ bool VPlanTransforms::handleUncountableEarlyExits(
           Style = UncountableExitStyle::MaskedHandleExitInScalarLoop;
   }
 
-  // Loads that may fault are replaced by speculative loads, if allowed.
+  // Loads that may fault are replaced by speculative loads, if allowed, or
+  // kept to be widened to fault-only-first loads.
+  bool HasLoadsAfterExits = false;
   if (Style == UncountableExitStyle::MaskedHandleExitInVectorLoop &&
-      !replaceUnsafeLoadsWithSpeculative(Plan, TheLoop, PSE, DT, AC)) {
+      !replaceUnsafeLoadsWithSpeculative(Plan, TheLoop, PSE, DT, AC,
+                                         &HasLoadsAfterExits)) {
     if (SideEffectVPBBs.empty()) {
       reportVectorizationFailure(
           "Auto-vectorization of early exit loops with potentially "
@@ -3612,6 +3615,59 @@ bool VPlanTransforms::handleUncountableEarlyExits(
       return false;
     }
     Style = UncountableExitStyle::MaskedHandleExitInScalarLoop;
+    HasLoadsAfterExits = false;
+  }
+  bool MaskAfterExits = !SideEffectVPBBs.empty() || HasLoadsAfterExits;
+
+  // Predicate everything after each fault-only-first load on the lanes it
+  // actually loaded, by branching on its mask to the latch. Like side effects,
+  // fault-only-first loads after an early exit must be masked with the lanes
+  // before the exit, so they must be dominated by it.
+  SmallVector<VPInstruction *> FFMasks;
+  for (VPBasicBlock *VPBB : vp_rpo_plain_cfg_loop_body(HeaderVPBB))
+    for (VPRecipeBase &R : *VPBB)
+      if (match(&R, m_VPInstruction<VPInstruction::FaultOnlyFirstMask>()))
+        FFMasks.push_back(cast<VPInstruction>(&R));
+  bool HasFaultingLoads = !FFMasks.empty();
+  if (HasFaultingLoads) {
+    for (auto [EarlyExitingVPBB, ExitBlock] :
+         vputils::getEarlyExits(Plan, MiddleVPBB)) {
+      SmallPtrSet<VPBlockBase *, 8> AfterExit;
+      SmallVector<VPBlockBase *> Worklist;
+      for (VPBlockBase *Succ : EarlyExitingVPBB->getSuccessors())
+        if (Succ != ExitBlock)
+          Worklist.push_back(Succ);
+      while (!Worklist.empty()) {
+        VPBlockBase *VPB = Worklist.pop_back_val();
+        if (isa<VPIRBasicBlock>(VPB) || !AfterExit.insert(VPB).second ||
+            VPB == LatchVPBB)
+          continue;
+        append_range(Worklist, VPB->getSuccessors());
+      }
+      for (VPInstruction *FFMask : FFMasks) {
+        VPBasicBlock *LoadVPBB = FFMask->getParent();
+        if (!AfterExit.contains(LoadVPBB))
+          continue;
+        if (!VPDT.properlyDominates(EarlyExitingVPBB, LoadVPBB)) {
+          reportVectorizationFailure(
+              "Early exit loop contains a potentially faulting load that may "
+              "execute after an exit it is not dominated by",
+              "EarlyExitConditionalFaultingLoad", ORE, TheLoop);
+          return false;
+        }
+        MaskAfterExits = true;
+      }
+    }
+    // Split the latch first, so recipes in it are also masked.
+    LatchVPBB = LatchVPBB->splitAt(LatchVPBB->getTerminator()->getIterator());
+    for (VPInstruction *FFMask : FFMasks) {
+      VPBasicBlock *VPBB = FFMask->getParent();
+      VPInstruction *Branch = VPBuilder::getToInsertAfter(FFMask).createNaryOp(
+          VPInstruction::BranchOnCond, {FFMask});
+      VPBB->splitAt(std::next(Branch->getIterator()));
+      VPBlockUtils::connectBlocks(VPBB, LatchVPBB);
+    }
+    VPDT.recalculate(Plan);
   }
 
   VPBuilder LatchBuilder(LatchVPBB->getTerminator());
@@ -3665,21 +3721,29 @@ bool VPlanTransforms::handleUncountableEarlyExits(
 
   if (Style == UncountableExitStyle::MaskedHandleExitInVectorLoop) {
     // Lanes past the exit can be poison that the scalar loop never branched on,
-    // so freeze them to prevent branching on poison.
+    // so freeze them to prevent branching on poison. The masks of lanes loaded
+    // by fault-only-first loads are never poison.
     for (VPBasicBlock *VPBB : vp_rpo_plain_cfg_loop_body(HeaderVPBB)) {
       VPRecipeBase *Term = VPBB->getTerminator();
-      if (!Term || VPBB == LatchVPBB)
+      if (!Term || VPBB == LatchVPBB ||
+          match(Term->getOperand(0),
+                m_VPInstruction<VPInstruction::FaultOnlyFirstMask>()))
         continue;
       Term->setOperand(0, VPBuilder(Term).createFreeze(Term->getOperand(0)));
     }
 
-    if (!SideEffectVPBBs.empty()) {
-      // Split the latch in case it has recipes with side effects.
-      LatchVPBB = LatchVPBB->splitAt(LatchVPBB->getTerminator()->getIterator());
+    if (MaskAfterExits || HasFaultingLoads) {
+      // Split the latch in case it has recipes with side effects. It was
+      // already split when branching from fault-only-first loads.
+      if (!HasFaultingLoads)
+        LatchVPBB =
+            LatchVPBB->splitAt(LatchVPBB->getTerminator()->getIterator());
       LatchBuilder.setInsertPoint(LatchVPBB->getTerminator());
 
       // Branch to the latch to skip any side effects past the exiting lane.
-      for (EarlyExitInfo &Exit : Exits) {
+      for (EarlyExitInfo &Exit : MaskAfterExits
+                                     ? MutableArrayRef<EarlyExitInfo>(Exits)
+                                     : MutableArrayRef<EarlyExitInfo>()) {
         VPBasicBlock *EarlyExitingVPBB = Exit.EarlyExitingVPBB;
         VPBuilder ExitingBuilder(EarlyExitingVPBB->getTerminator());
         VPValue *ExitMask = ExitingBuilder.createWidenIntrinsic(
