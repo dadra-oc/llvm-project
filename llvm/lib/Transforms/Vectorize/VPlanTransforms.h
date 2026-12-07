@@ -396,6 +396,14 @@ struct VPlanTransforms {
   /// Remove dead recipes from \p Plan.
   static void removeDeadRecipes(VPlan &Plan);
 
+  /// Make the vector loop of \p Plan step by \p Step instead of VFxUF, which
+  /// may vary across iterations, and return the resulting step. If the loop
+  /// already steps by a variable amount, it steps by the minimum of both. The
+  /// canonical IV is replaced by a VPCurrentIterationPHIRecipe, and inductions
+  /// step by the new step. \p Step must dominate the canonical IV
+  /// increment; the returned step has the canonical IV type.
+  static VPValue *addVariableStep(VPlan &Plan, VPValue *Step);
+
   /// Replace loads that may fault with @llvm.speculative.load, backed by an
   /// oracle plan replaying \p Plan's exit conditions. Must run before the early
   /// exits are flattened. Returns false if a load cannot be replaced, or if any

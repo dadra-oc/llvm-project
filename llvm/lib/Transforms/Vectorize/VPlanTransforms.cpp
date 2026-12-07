@@ -6728,3 +6728,78 @@ bool VPlanTransforms::widenCompressingPatterns(VPlan &Plan,
 
   return true;
 }
+
+VPValue *VPlanTransforms::addVariableStep(VPlan &Plan, VPValue *Step) {
+  VPRegionBlock *LoopRegion = Plan.getVectorLoopRegion();
+  VPBasicBlock *Header = LoopRegion->getEntryBasicBlock();
+  Type *CanIVTy = LoopRegion->getCanonicalIVType();
+  VPInstruction *CanIVInc = LoopRegion->getOrCreateCanonicalIVIncrement();
+  auto CurrentIterations =
+      make_filter_range(Header->phis(), IsaPred<VPCurrentIterationPHIRecipe>);
+
+  // If the loop already steps by a variable amount, step by the minimum of both
+  // instead. Its users after the new step, like the increment of the current
+  // iteration, and the inductions are updated. Users before it, which only see
+  // the old step, keep it.
+  if (!CurrentIterations.empty()) {
+    auto *CurrentIteration =
+        cast<VPCurrentIterationPHIRecipe>(&*CurrentIterations.begin());
+    auto *NextIter = cast<VPInstruction>(CurrentIteration->getBackedgeValue());
+    VPValue *OldStep = NextIter->getOperand(0);
+    VPBuilder Builder(NextIter);
+    VPValue *StepAsIdx =
+        Builder.createScalarZExtOrTrunc(Step, CanIVTy, NextIter->getDebugLoc());
+    VPValue *Cmp = Builder.createICmp(CmpInst::ICMP_ULT, StepAsIdx, OldStep);
+    VPValue *NewStep = Builder.createSelect(Cmp, StepAsIdx, OldStep);
+    VPDominatorTree VPDT(Plan);
+    OldStep->replaceUsesWithIf(NewStep, [&](VPUser *U) {
+      return VPDT.properlyDominates(NewStep->getDefiningRecipe(),
+                                    cast<VPRecipeBase>(U));
+    });
+    for (VPBasicBlock *VPBB : VPBlockUtils::blocksOnly<VPBasicBlock>(
+             vp_depth_first_deep(LoopRegion->getEntry())))
+      for (VPRecipeBase &R : *VPBB)
+        if (isa<VPWidenInductionRecipe>(R) ||
+            (isa<VPScalarIVStepsRecipe>(R) &&
+             VPDT.properlyDominates(NewStep->getDefiningRecipe(), &R)))
+          R.setOperand(2, NewStep);
+    return NewStep;
+  }
+
+  auto *CurrentIteration = new VPCurrentIterationPHIRecipe(
+      Plan.getZero(CanIVTy), DebugLoc::getUnknown());
+  CurrentIteration->insertBefore(Header->begin());
+  VPBuilder Builder(CanIVInc);
+  VPValue *StepAsIdx =
+      Builder.createScalarZExtOrTrunc(Step, CanIVTy, CanIVInc->getDebugLoc());
+  VPValue *NextIter =
+      Builder.createAdd(StepAsIdx, CurrentIteration, CanIVInc->getDebugLoc(),
+                        "current.iteration.next", CanIVInc->getNoWrapFlags());
+  CurrentIteration->addBackedgeValue(NextIter);
+
+  // Inductions widened by the vectorizer step by the new step, converted right
+  // after it so it is available to them. The increment of the canonical IV is
+  // not updated.
+  VPValue *InductionStep =
+      Step->getDefiningRecipe()
+          ? VPBuilder::getToInsertAfter(Step->getDefiningRecipe())
+                .createScalarZExtOrTrunc(Step, CanIVTy, DebugLoc::getUnknown())
+          : StepAsIdx;
+  // Scalar steps only use VF to offset unrolled parts, so they keep it if the
+  // new step is only available after them.
+  VPDominatorTree VPDT(Plan);
+  Plan.getVF().replaceUsesWithIf(InductionStep, [&](VPUser *U) {
+    if (isa<VPWidenIntOrFpInductionRecipe>(U))
+      return true;
+    auto *Steps = dyn_cast<VPScalarIVStepsRecipe>(U);
+    return Steps &&
+           (!InductionStep->getDefiningRecipe() ||
+            VPDT.properlyDominates(InductionStep->getDefiningRecipe(), Steps));
+  });
+  Plan.getVFxUF().replaceUsesWithIf(InductionStep,
+                                    IsaPred<VPWidenPointerInductionRecipe>);
+
+  LoopRegion->getCanonicalIV()->replaceUsesWithIf(CurrentIteration,
+                                                  not_equal_to(CanIVInc));
+  return StepAsIdx;
+}
