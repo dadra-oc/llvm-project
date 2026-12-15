@@ -117,6 +117,16 @@ static VPRecipeBase *optimizeMaskToEVL(VPValue *HeaderMask,
     return new VPWidenLoadEVLRecipe(cast<VPWidenLoadRecipe>(CurRecipe), Addr,
                                     EVL, Mask);
 
+  // A fault-only-first load reads at most EVL lanes, so use the EVL instead of
+  // masking with the first EVL lanes.
+  if (auto *FFLoad = dyn_cast<VPWidenFirstFaultingLoadRecipe>(&CurRecipe))
+    if (FFLoad->getMask() &&
+        match(FFLoad->getMask(), m_RemoveMask(HeaderMask, Mask)))
+      return new VPWidenFirstFaultingLoadRecipe(
+          cast<LoadInst>(FFLoad->getIngredient()), FFLoad->getAddr(),
+          FFLoad->getOracleOperands(), Mask, FFLoad->isConsecutive(), *FFLoad,
+          DL, &EVL);
+
   if (match(&CurRecipe,
             m_MaskedLoad(m_VPValue(EndPtr),
                          m_Reverse(m_RemoveMask(HeaderMask, Mask)))) &&
@@ -257,6 +267,53 @@ optimizeExpressionRecipeToEVL(VPValue *HeaderMask, VPRecipeBase &CurRecipe,
   return true;
 }
 
+/// Returns true if \p V is at most \p EVL: the number of lanes loaded by a
+/// fault-only-first load using \p EVL, possibly extended or truncated, or the
+/// minimum of values one of which is.
+static bool isFirstFaultingCountAtMostEVL(VPValue *V, VPValue &EVL) {
+  VPValue *Op;
+  if (match(V, m_ZExtOrTruncOrSelf(m_VPValue(Op))))
+    V = Op;
+  if (auto *FFLoad = dyn_cast_if_present<VPWidenFirstFaultingLoadRecipe>(
+          V->getDefiningRecipe()))
+    return V == FFLoad->getCount() && FFLoad->getEVL() == &EVL;
+  VPValue *A, *B;
+  return match(V, m_Select(m_SpecificICmp(CmpInst::ICMP_ULT, m_VPValue(A),
+                                          m_VPValue(B)),
+                           m_Deferred(A), m_Deferred(B))) &&
+         (isFirstFaultingCountAtMostEVL(A, EVL) ||
+          isFirstFaultingCountAtMostEVL(B, EVL));
+}
+
+/// Replace the minimum of \p EVL and the lanes loaded by fault-only-first
+/// loads using \p EVL by the latter, which is at most \p EVL.
+static void foldFirstFaultingStepToEVL(VPlan &Plan, VPValue &EVL) {
+  for (VPUser *U : to_vector(EVL.users())) {
+    auto *EVLAsIdx = dyn_cast<VPSingleDefRecipe>(U);
+    if (!EVLAsIdx || !match(static_cast<VPValue *>(EVLAsIdx),
+                            m_ZExtOrTruncOrSelf(m_Specific(&EVL))))
+      continue;
+    for (VPUser *CmpU : to_vector(EVLAsIdx->users())) {
+      VPValue *Count;
+      auto *Cmp = dyn_cast<VPSingleDefRecipe>(CmpU);
+      if (!Cmp ||
+          !match(static_cast<VPValue *>(Cmp),
+                 m_SpecificICmp(CmpInst::ICMP_ULT, m_Specific(EVLAsIdx),
+                                m_VPValue(Count))) ||
+          !isFirstFaultingCountAtMostEVL(Count, EVL))
+        continue;
+      for (VPUser *SelU : to_vector(Cmp->users())) {
+        auto *Sel = dyn_cast<VPSingleDefRecipe>(SelU);
+        if (Sel && match(static_cast<VPValue *>(Sel),
+                         m_Select(m_Specific(Cmp), m_Specific(EVLAsIdx),
+                                  m_Specific(Count))))
+          Sel->replaceAllUsesWith(Count);
+      }
+    }
+  }
+  VPlanTransforms::removeDeadRecipes(Plan);
+}
+
 /// Optimize away any EVL-based header masks to VP intrinsic based recipes.
 /// The transforms here need to preserve the original semantics.
 void VPlanTransforms::optimizeEVLMasks(VPlan &Plan) {
@@ -364,6 +421,10 @@ void VPlanTransforms::optimizeEVLMasks(VPlan &Plan) {
     for (VPValue *Op : PossiblyDead)
       vputils::recursivelyDeleteDeadRecipes(Op);
   }
+
+  // Fault-only-first loads using the EVL load at most EVL lanes, so the loop
+  // steps by the lanes they loaded instead of the minimum of them and the EVL.
+  foldFirstFaultingStepToEVL(Plan, *EVL);
 }
 
 /// After replacing the canonical IV with a EVL-based IV, fixup recipes that use

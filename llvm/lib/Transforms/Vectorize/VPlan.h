@@ -4028,12 +4028,18 @@ protected:
 struct LLVM_ABI_FOR_TEST VPWidenFirstFaultingLoadRecipe final
     : public VPRecipeBase,
       public VPWidenMemoryRecipe {
+  /// Creates a fault-only-first load of \p Load from \p Addr, with the oracle
+  /// operands \p OracleOps, an optional \p Mask and an optional explicit
+  /// vector length \p EVL, the runtime VF if none is provided.
   VPWidenFirstFaultingLoadRecipe(LoadInst &Load, VPValue *Addr,
                                  ArrayRef<VPValue *> OracleOps, VPValue *Mask,
                                  bool Consecutive, const VPIRMetadata &Metadata,
-                                 DebugLoc DL)
+                                 DebugLoc DL, VPValue *EVL = nullptr)
       : VPRecipeBase(VPRecipeBase::VPWidenFirstFaultingLoadSC, {Addr}, DL),
-        VPWidenMemoryRecipe(Load, Load.getAlign(), Consecutive, Metadata) {
+        VPWidenMemoryRecipe(Load, Load.getAlign(), Consecutive, Metadata),
+        HasEVL(EVL) {
+    if (EVL)
+      addOperand(EVL);
     for (VPValue *Op : OracleOps)
       addOperand(Op);
     setMask(Mask);
@@ -4045,7 +4051,7 @@ struct LLVM_ABI_FOR_TEST VPWidenFirstFaultingLoadRecipe final
   VPWidenFirstFaultingLoadRecipe *clone() override {
     return new VPWidenFirstFaultingLoadRecipe(
         cast<LoadInst>(Ingredient), getAddr(), getOracleOperands(), getMask(),
-        Consecutive, *this, getDebugLoc());
+        Consecutive, *this, getDebugLoc(), getEVL());
   }
 
   VP_CLASSOF_IMPL(VPRecipeBase::VPWidenFirstFaultingLoadSC);
@@ -4060,10 +4066,14 @@ struct LLVM_ABI_FOR_TEST VPWidenFirstFaultingLoadRecipe final
     return const_cast<VPWidenFirstFaultingLoadRecipe *>(this)->getVPValue(1);
   }
 
+  /// Returns the explicit vector length, or nullptr if the load uses the
+  /// runtime VF.
+  VPValue *getEVL() const { return HasEVL ? getOperand(1) : nullptr; }
+
   /// Returns the oracle followed by its arguments, if any.
   ArrayRef<VPValue *> getOracleOperands() const {
     return ArrayRef<VPValue *>(op_begin(), op_end())
-        .drop_front()
+        .drop_front(HasEVL ? 2 : 1)
         .drop_back(isMasked() ? 1 : 0);
   }
 
@@ -4078,8 +4088,8 @@ struct LLVM_ABI_FOR_TEST VPWidenFirstFaultingLoadRecipe final
   bool usesFirstLaneOnly(const VPValue *Op) const override {
     assert(is_contained(operands(), Op) &&
            "Op must be an operand of the recipe");
-    // The oracle and its arguments are scalars, and consecutive loads only
-    // demand the first lane of their address.
+    // The EVL, the oracle and its arguments are scalars, and consecutive loads
+    // only demand the first lane of their address.
     return Op != getMask() && (Op != getAddr() || isConsecutive());
   }
 
@@ -4092,6 +4102,9 @@ protected:
   void printRecipe(raw_ostream &O, const Twine &Indent,
                    VPSlotTracker &SlotTracker) const override;
 #endif
+
+private:
+  bool HasEVL;
 };
 
 /// A recipe for widening load operations with vector-predication intrinsics,

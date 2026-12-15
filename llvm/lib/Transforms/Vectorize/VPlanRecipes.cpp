@@ -4794,7 +4794,8 @@ void VPWidenFirstFaultingLoadRecipe::execute(VPTransformState &State) {
   Value *Addr = State.get(getAddr(), /*IsScalar=*/true);
   Value *Mask = getMask() ? State.get(getMask())
                           : Builder.getAllOnesMask(DataTy->getElementCount());
-  Value *EVL = getRuntimeVF(Builder, Builder.getInt32Ty(), State.VF);
+  Value *EVL = getEVL() ? State.get(getEVL(), VPLane(0))
+                        : getRuntimeVF(Builder, Builder.getInt32Ty(), State.VF);
 
   // The oracle limits the lanes considered accessed to the ones the scalar
   // loop accesses.
