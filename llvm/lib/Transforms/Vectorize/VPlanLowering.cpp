@@ -223,12 +223,23 @@ void VPlanTransforms::materializeHeaderMask(
   if (!HeaderMask)
     return;
 
+  // If the loop steps by a variable amount, the header mask covers the lanes
+  // from the current iteration up to the trip count.
+  VPBasicBlock *Header = LoopRegion->getEntryBasicBlock();
+  if (auto *CurrentIteration = dyn_cast_if_present<VPCurrentIterationPHIRecipe>(
+          Header->empty() ? nullptr : &Header->front())) {
+    VPBuilder Builder(Header->getFirstNonPhi());
+    HeaderMask->replaceAllUsesWith(Builder.createNaryOp(
+        VPInstruction::ActiveLaneMask, {CurrentIteration, Plan.getTripCount()},
+        nullptr, "active.lane.mask"));
+    return;
+  }
+
   if (UseActiveLaneMaskForControlFlow) {
     HeaderMask->replaceAllUsesWith(addVPLaneMaskPhiAndUpdateExitBranch(Plan));
     return;
   }
 
-  VPBasicBlock *Header = LoopRegion->getEntryBasicBlock();
   VPBuilder Builder(Header->getFirstNonPhi());
   auto *WideCanonicalIV = Builder.insert(new VPWidenCanonicalIVRecipe(
       LoopRegion->getCanonicalIV(),

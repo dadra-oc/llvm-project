@@ -6304,24 +6304,6 @@ LoopVectorizationPlanner::tryToBuildVPlan1(LoopVectorizationCostModel &PlanCM) {
       return nullptr;
     }
 
-    // TODO: Support tail folding with fault-only-first loads.
-    bool HasFaultOnlyFirstMasks = any_of(
-        VPBlockUtils::blocksOnly<VPBasicBlock>(
-            vp_depth_first_shallow(VPlan0->getEntry())),
-        [](VPBasicBlock *VPBB) {
-          return any_of(*VPBB, [](VPRecipeBase &R) {
-            auto *VPI = dyn_cast<VPInstruction>(&R);
-            return VPI && VPI->getOpcode() == VPInstruction::FaultOnlyFirstMask;
-          });
-        });
-    if (HasFaultOnlyFirstMasks && PlanCM.foldTailByMasking() &&
-        !PlanCM.tryToDisableTailFolding()) {
-      reportVectorizationFailure(
-          "Cannot fold tail by masking with fault-only-first loads",
-          "FirstFaultingLoadCannotFoldTail", ORE, OrigLoop);
-      return nullptr;
-    }
-
     // Exiting in the scalar loop requires a scalar epilogue for now.
     if (EEStyle == UncountableExitStyle::MaskedHandleExitInScalarLoop &&
         PlanCM.foldTailByMasking() && !PlanCM.tryToDisableTailFolding()) {

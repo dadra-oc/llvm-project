@@ -7052,16 +7052,19 @@ bool VPlanTransforms::addFirstFaultingLoadsStep(VPlan &Plan) {
       &LoopRegion->getEntryBasicBlock()->front());
   VPValue *NextIter = CurrentIteration->getBackedgeValue();
 
-  // The vector loop may process fewer than VF lanes in any iteration, so it
+  // The vector loop may process fewer than VF lanes in any iteration. If the
+  // tail is folded, it runs until all iterations are processed. Otherwise, it
   // can only run another iteration if VF lanes still fit in the trip count.
   auto *Latch = LoopRegion->getExitingBasicBlock();
   auto *LatchTerm = cast<VPInstruction>(Latch->getTerminator());
   assert(LatchTerm->getOpcode() == VPInstruction::BranchOnTwoConds &&
          "Expected an uncountable early exit latch");
   VPBuilder Builder(LatchTerm);
-  VPValue *NextPlusVF = Builder.createAdd(NextIter, &Plan.getVF());
-  LatchTerm->setOperand(1, Builder.createICmp(CmpInst::ICMP_UGE, NextPlusVF,
-                                              Plan.getTripCount()));
+  VPValue *Processed = Plan.hasTailFolded()
+                           ? NextIter
+                           : Builder.createAdd(NextIter, &Plan.getVF());
+  LatchTerm->setOperand(
+      1, Builder.createICmp(CmpInst::ICMP_UGE, Processed, Plan.getTripCount()));
 
   // Since the vector loop may have run fewer scalar iterations due to a fault,
   // it may not have run vector trip count iterations, so we need to update the
