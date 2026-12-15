@@ -268,15 +268,17 @@ optimizeExpressionRecipeToEVL(VPValue *HeaderMask, VPRecipeBase &CurRecipe,
 }
 
 /// Returns true if \p V is at most \p EVL: the number of lanes loaded by a
-/// fault-only-first load using \p EVL, possibly extended or truncated, or the
-/// minimum of values one of which is.
+/// fault-only-first load using \p EVL or a value at most \p EVL as EVL,
+/// possibly extended or truncated, or the minimum of values one of which is.
 static bool isFirstFaultingCountAtMostEVL(VPValue *V, VPValue &EVL) {
   VPValue *Op;
   if (match(V, m_ZExtOrTruncOrSelf(m_VPValue(Op))))
     V = Op;
   if (auto *FFLoad = dyn_cast_if_present<VPWidenFirstFaultingLoadRecipe>(
           V->getDefiningRecipe()))
-    return V == FFLoad->getCount() && FFLoad->getEVL() == &EVL;
+    return V == FFLoad->getCount() && FFLoad->getEVL() &&
+           (FFLoad->getEVL() == &EVL ||
+            isFirstFaultingCountAtMostEVL(FFLoad->getEVL(), EVL));
   VPValue *A, *B;
   return match(V, m_Select(m_SpecificICmp(CmpInst::ICMP_ULT, m_VPValue(A),
                                           m_VPValue(B)),
@@ -314,22 +316,31 @@ static void foldFirstFaultingStepToEVL(VPlan &Plan, VPValue &EVL) {
   VPlanTransforms::removeDeadRecipes(Plan);
 }
 
-/// Optimize away any EVL-based header masks to VP intrinsic based recipes.
-/// The transforms here need to preserve the original semantics.
-void VPlanTransforms::optimizeEVLMasks(VPlan &Plan) {
-  // Find the EVL-based header mask if it exists: icmp ult step-vector, EVL
-  VPValue *HeaderMask = nullptr, *EVL = nullptr;
-  for (VPRecipeBase &R : *Plan.getVectorLoopRegion()->getEntryBasicBlock()) {
-    if (match(&R, m_SpecificICmp(CmpInst::ICMP_ULT, m_StepVector(),
-                                 m_VPValue(EVL))) &&
-        match(EVL, m_EVL(m_VPValue()))) {
-      HeaderMask = R.getVPSingleValue();
-      break;
-    }
-  }
-  if (!HeaderMask)
-    return;
+/// Returns true if \p V is the number of lanes loaded by fault-only-first
+/// loads: the count of a fault-only-first load, possibly extended or
+/// truncated, or the minimum of such counts.
+static bool isFirstFaultingCount(VPValue *V) {
+  VPValue *Op;
+  if (match(V, m_ZExtOrTruncOrSelf(m_VPValue(Op))))
+    V = Op;
+  if (auto *FFLoad = dyn_cast_if_present<VPWidenFirstFaultingLoadRecipe>(
+          V->getDefiningRecipe()))
+    return V == FFLoad->getCount();
+  VPValue *A, *B;
+  return match(V, m_Select(m_SpecificICmp(CmpInst::ICMP_ULT, m_VPValue(A),
+                                          m_VPValue(B)),
+                           m_Deferred(A), m_Deferred(B))) &&
+         isFirstFaultingCount(A) && isFirstFaultingCount(B);
+}
 
+/// Replace the uses of \p HeaderMask, a mask whose active lanes are exactly the
+/// first \p EVL lanes, with VP intrinsic based recipes using \p EVL. The
+/// transforms here need to preserve the original semantics.
+static void replaceHeaderMaskWithEVL(VPlan &Plan, VPValue *HeaderMask,
+                                     VPValue *EVL) {
+  assert((match(EVL, m_EVL(m_VPValue())) || isFirstFaultingCount(EVL)) &&
+         "EVL must be the EVL of the loop or the lanes loaded by "
+         "fault-only-first loads");
   SmallVector<VPRecipeBase *> OldRecipes;
   for (VPUser *U : vputils::collectUsersRecursively(HeaderMask)) {
     VPRecipeBase *R = cast<VPRecipeBase>(U);
@@ -421,10 +432,203 @@ void VPlanTransforms::optimizeEVLMasks(VPlan &Plan) {
     for (VPValue *Op : PossiblyDead)
       vputils::recursivelyDeleteDeadRecipes(Op);
   }
+}
+
+/// Optimize away any EVL-based header masks to VP intrinsic based recipes.
+void VPlanTransforms::optimizeEVLMasks(VPlan &Plan) {
+  // Find the EVL-based header mask if it exists: icmp ult step-vector, EVL
+  VPValue *HeaderMask = nullptr, *EVL = nullptr;
+  for (VPRecipeBase &R : *Plan.getVectorLoopRegion()->getEntryBasicBlock()) {
+    if (match(&R, m_SpecificICmp(CmpInst::ICMP_ULT, m_StepVector(),
+                                 m_VPValue(EVL))) &&
+        match(EVL, m_EVL(m_VPValue()))) {
+      HeaderMask = R.getVPSingleValue();
+      break;
+    }
+  }
+  if (!HeaderMask)
+    return;
+
+  replaceHeaderMaskWithEVL(Plan, HeaderMask, EVL);
 
   // Fault-only-first loads using the EVL load at most EVL lanes, so the loop
   // steps by the lanes they loaded instead of the minimum of them and the EVL.
   foldFirstFaultingStepToEVL(Plan, *EVL);
+}
+
+/// Fold the minimum of the counts of two fault-only-first loads A and B if A
+/// uses the count of B as its EVL: then A never loads more lanes than B.
+static void foldFirstFaultingCountMinimums(VPlan &Plan) {
+  VPRegionBlock *LoopRegion = Plan.getVectorLoopRegion();
+  for (VPBasicBlock *VPBB : VPBlockUtils::blocksOnly<VPBasicBlock>(
+           vp_depth_first_deep(LoopRegion->getEntry()))) {
+    for (VPRecipeBase &R : make_early_inc_range(*VPBB)) {
+      VPValue *A, *B, *CountA, *CountB;
+      if (!match(&R, m_Select(m_SpecificICmp(CmpInst::ICMP_ULT, m_VPValue(A),
+                                             m_VPValue(B)),
+                              m_Deferred(A), m_Deferred(B))) ||
+          !match(A, m_ZExtOrTruncOrSelf(m_VPValue(CountA))) ||
+          !match(B, m_ZExtOrTruncOrSelf(m_VPValue(CountB))))
+        continue;
+      auto *FFLoad = dyn_cast_if_present<VPWidenFirstFaultingLoadRecipe>(
+          CountA->getDefiningRecipe());
+      if (!FFLoad || CountA != FFLoad->getCount() ||
+          FFLoad->getEVL() != CountB)
+        continue;
+      VPValue *Cmp = R.getOperand(0);
+      R.getVPSingleValue()->replaceAllUsesWith(A);
+      R.eraseFromParent();
+      vputils::recursivelyDeleteDeadRecipes(Cmp);
+    }
+  }
+}
+
+/// Fold vp.merge(true, ALM(0, Count), false, EVL) to ALM(0, Count) if \p Count
+/// is at most \p EVL: the lanes from EVL on are already inactive. It is left
+/// over by replacing the mask of an earlier fault-only-first load in
+/// (logical-and earlier-mask, later-mask).
+static void foldFirstFaultingMaskMerges(VPlan &Plan) {
+  VPRegionBlock *LoopRegion = Plan.getVectorLoopRegion();
+  for (VPBasicBlock *VPBB : VPBlockUtils::blocksOnly<VPBasicBlock>(
+           vp_depth_first_deep(LoopRegion->getEntry()))) {
+    for (VPRecipeBase &R : make_early_inc_range(*VPBB)) {
+      auto *Merge = dyn_cast<VPWidenIntrinsicRecipe>(&R);
+      VPValue *Count;
+      if (!Merge || Merge->getVectorIntrinsicID() != Intrinsic::vp_merge ||
+          !match(Merge->getOperand(0), m_True()) ||
+          !match(Merge->getOperand(1),
+                 m_VPInstruction<VPInstruction::ActiveLaneMask>(
+                     m_ZeroInt(), m_VPValue(Count))) ||
+          !match(Merge->getOperand(2), m_False()) ||
+          !isFirstFaultingCountAtMostEVL(Count, *Merge->getOperand(3)))
+        continue;
+      Merge->replaceAllUsesWith(Merge->getOperand(1));
+      Merge->eraseFromParent();
+    }
+  }
+}
+
+void VPlanTransforms::optimizeFFMasksToEVL(VPlan &Plan) {
+  VPRegionBlock *LoopRegion = Plan.getVectorLoopRegion();
+  if (!LoopRegion)
+    return;
+  // Find the EVL-based header mask, if the tail is folded with EVL.
+  VPValue *HeaderMask = nullptr, *HeaderEVL = nullptr;
+  for (VPRecipeBase &R : *LoopRegion->getEntryBasicBlock()) {
+    if (match(&R, m_SpecificICmp(CmpInst::ICMP_ULT, m_StepVector(),
+                                 m_VPValue(HeaderEVL))) &&
+        match(HeaderEVL, m_EVL(m_VPValue()))) {
+      HeaderMask = R.getVPSingleValue();
+      break;
+    }
+  }
+
+  // Make fault-only-first loads masked by the header mask use its EVL first,
+  // so they load at most EVL lanes, and the header mask is implied by their
+  // masks.
+  if (HeaderMask) {
+    for (VPBasicBlock *VPBB : VPBlockUtils::blocksOnly<VPBasicBlock>(
+             vp_depth_first_deep(LoopRegion->getEntry()))) {
+      for (VPRecipeBase &R : make_early_inc_range(*VPBB)) {
+        auto *FFLoad = dyn_cast<VPWidenFirstFaultingLoadRecipe>(&R);
+        if (!FFLoad)
+          continue;
+        VPRecipeBase *NewR = optimizeMaskToEVL(HeaderMask, R, *HeaderEVL);
+        if (!NewR)
+          continue;
+        VPValue *OldMask = FFLoad->getMask();
+        NewR->insertBefore(&R);
+        for (auto [Old, New] :
+             zip_equal(R.definedValues(), NewR->definedValues()))
+          Old->replaceAllUsesWith(New);
+        R.eraseFromParent();
+        // Keep the header mask: optimizeEVLMasks still looks for it.
+        if (OldMask != HeaderMask)
+          vputils::recursivelyDeleteDeadRecipes(OldMask);
+      }
+    }
+  }
+  Type *I32Ty = IntegerType::get(Plan.getContext(), 32);
+
+  // The masks of fault-only-first loads, ALM(0, count), are active on exactly
+  // the first count lanes, like an EVL-based header mask. Replace them one at
+  // a time, in program order, so a fault-only-first load masked by an earlier
+  // one uses its count as EVL.
+  SmallPtrSet<VPRecipeBase *, 8> Done;
+  while (true) {
+    foldFirstFaultingCountMinimums(Plan);
+    foldFirstFaultingMaskMerges(Plan);
+    VPInstruction *MaskR = nullptr;
+    VPValue *Count = nullptr;
+    for (VPBasicBlock *VPBB : VPBlockUtils::blocksOnly<VPBasicBlock>(
+             vp_depth_first_deep(LoopRegion->getEntry()))) {
+      for (VPRecipeBase &R : *VPBB) {
+        if (Done.contains(&R) ||
+            !match(&R, m_VPInstruction<VPInstruction::ActiveLaneMask>(
+                           m_ZeroInt(), m_VPValue(Count))) ||
+            !isFirstFaultingCount(Count) ||
+            R.getVPSingleValue()->getNumUsers() == 0)
+          continue;
+        MaskR = cast<VPInstruction>(&R);
+        break;
+      }
+      if (MaskR)
+        break;
+    }
+    if (!MaskR)
+      break;
+    Done.insert(MaskR);
+
+    VPValue *EVL;
+    if (!match(Count, m_ZExtOrTruncOrSelf(m_VPValue(EVL))) ||
+        EVL->getScalarType() != I32Ty)
+      EVL = VPBuilder(MaskR).createScalarZExtOrTrunc(Count, I32Ty,
+                                                     MaskR->getDebugLoc());
+
+    // VPlanPredicator combines the mask with the in-mask of the block of the
+    // fault-only-first load: (logical-and in-mask, ff.mask). Put it first, so
+    // the mask can be removed from its users. If the fault-only-first loads
+    // load at most EVL lanes, the EVL-based header mask is implied by it.
+    bool ImpliesHeaderMask =
+        HeaderMask && isFirstFaultingCountAtMostEVL(Count, *HeaderEVL);
+    for (VPUser *U : to_vector(MaskR->users())) {
+      VPValue *InMask, *Rest;
+      auto *LogicalAnd = dyn_cast<VPSingleDefRecipe>(U);
+      if (!LogicalAnd ||
+          !match(static_cast<VPValue *>(LogicalAnd),
+                 m_LogicalAnd(m_VPValue(InMask), m_Specific(MaskR))) ||
+          InMask == MaskR)
+        continue;
+      VPBuilder Builder(LogicalAnd);
+      VPValue *New;
+      if (ImpliesHeaderMask && match(InMask, m_RemoveMask(HeaderMask, Rest)))
+        New = Rest ? Builder.createLogicalAnd(MaskR, Rest,
+                                              LogicalAnd->getDebugLoc())
+                   : MaskR;
+      else
+        New =
+            Builder.createLogicalAnd(MaskR, InMask, LogicalAnd->getDebugLoc());
+      LogicalAnd->replaceAllUsesWith(New);
+      LogicalAnd->eraseFromParent();
+    }
+    // (logical-and header-mask, (logical-and ff.mask, X)) is (logical-and
+    // ff.mask, X).
+    if (ImpliesHeaderMask)
+      for (VPUser *U : to_vector(MaskR->users())) {
+        auto *Inner = dyn_cast<VPSingleDefRecipe>(U);
+        if (!Inner)
+          continue;
+        for (VPUser *UU : to_vector(Inner->users())) {
+          auto *Outer = dyn_cast<VPSingleDefRecipe>(UU);
+          if (Outer &&
+              match(static_cast<VPValue *>(Outer),
+                    m_LogicalAnd(m_Specific(HeaderMask), m_Specific(Inner))))
+            Outer->replaceAllUsesWith(Inner);
+        }
+      }
+
+    replaceHeaderMaskWithEVL(Plan, MaskR, EVL);
+  }
 }
 
 /// After replacing the canonical IV with a EVL-based IV, fixup recipes that use

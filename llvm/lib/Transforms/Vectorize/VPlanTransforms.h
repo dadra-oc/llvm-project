@@ -413,6 +413,12 @@ struct VPlanTransforms {
   /// fault-only-first loads. Returns false if it cannot be done.
   static bool addFirstFaultingLoadsStep(VPlan &Plan);
 
+  /// Replace the masks of the lanes loaded by fault-only-first loads with
+  /// VP intrinsic based recipes using the number of loaded lanes as EVL, like
+  /// optimizeEVLMasks does for the EVL-based header mask. A fault-only-first
+  /// load masked by an earlier one uses its count as EVL.
+  static void optimizeFFMasksToEVL(VPlan &Plan);
+
   /// Replace loads that may fault with @llvm.speculative.load, backed by an
   /// oracle plan replaying \p Plan's exit conditions. Must run before the early
   /// exits are flattened. Returns false if a load cannot be replaced, or if any

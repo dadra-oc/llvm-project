@@ -87,6 +87,8 @@ defm : OptionalEnumField<"epilogue-tail-folding-policy", "TailFoldingPolicyTy", 
   "Epilogue-tail-folding preferences over creating an epilogue loop">;
 defm : OptionalValueField<"epilogue-vectorization-minimum-VF", "unsigned",
   "Only loops with vectorization factor equal to or larger than the specified value are considered for epilogue vectorization">;
+defm : OptionalBoolField<"force-first-faulting-load-evl",
+  "Override whether the lanes loaded by fault-only-first loads are used as EVL of vector-predicated recipes instead of masks">;
 defm : OptionalBoolField<"force-ordered-reductions",
   "Enable the vectorisation of loops with in-order (strict) FP reductions">;
 defm : BoolField<"force-partial-aliasing-vectorization", "false",

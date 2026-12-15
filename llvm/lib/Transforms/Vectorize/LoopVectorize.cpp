@@ -6352,9 +6352,14 @@ void LoopVectorizationPlanner::buildVPlans(VPlan &VPlan1, ElementCount MinVF,
     if (!RUN_VPLAN_PASS(VPlanTransforms::addFirstFaultingLoadsStep, *Plan))
       continue;
     // TODO: try to put addExplicitVectorLength close to addActiveLaneMask
-    if (PlanCM.foldTailWithEVL()) {
+    if (PlanCM.foldTailWithEVL())
       RUN_VPLAN_PASS(VPlanTransforms::addExplicitVectorLength, *Plan,
                      Config.getMaxSafeElements());
+    if (!Plan->hasScalarVFOnly() &&
+        valueOr(Config.getOpts().force_first_faulting_load_evl,
+                TTI.hasActiveVectorLength()))
+      RUN_VPLAN_PASS(VPlanTransforms::optimizeFFMasksToEVL, *Plan);
+    if (PlanCM.foldTailWithEVL()) {
       RUN_VPLAN_PASS(VPlanTransforms::optimizeEVLMasks, *Plan);
       VPCostContext CostCtx(*TLI, *Plan, *CM, Config);
       RUN_VPLAN_PASS(VPlanTransforms::foldPredicateMerge, *Plan, CostCtx);

@@ -58,9 +58,8 @@ define i64 @find_first_eq_const(ptr %A, i64 %n) {
 ; CHECK-NEXT:      vp<[[VP6:%[0-9]+]]> = vector-pointer inbounds i8, ir<%gep.A>, ir<1>
 ; CHECK-NEXT:      WIDEN-FF vp<[[VP7:%[0-9]+]]>, vp<[[VP8:%[0-9]+]]> = load vp<[[VP6]]>, vp<[[VP2]]>, ir<%A>, vp<[[VP5]]>, vp<[[VP0]]>
 ; CHECK-NEXT:      EMIT-SCALAR vp<[[VP9:%[0-9]+]]> = zext vp<[[VP8]]> to i64
-; CHECK-NEXT:      EMIT vp<%ff.mask> = active lane mask ir<0>, vp<[[VP9]]>
 ; CHECK-NEXT:      WIDEN ir<%cmp> = icmp eq vp<[[VP7]]>, ir<42>
-; CHECK-NEXT:      EMIT vp<[[VP10:%[0-9]+]]> = logical-and vp<%ff.mask>, ir<%cmp>
+; CHECK-NEXT:      WIDEN-INTRINSIC vp<[[VP10:%[0-9]+]]> = call llvm.vp.merge(ir<true>, ir<%cmp>, ir<false>, vp<[[VP8]]>)
 ; CHECK-NEXT:      EMIT vp<[[VP11:%[0-9]+]]> = freeze vp<[[VP10]]>
 ; CHECK-NEXT:      EMIT vp<[[VP12:%[0-9]+]]> = any-of vp<[[VP11]]>
 ; CHECK-NEXT:      EMIT vp<%current.iteration.next> = add nuw vp<[[VP9]]>, vp<[[VP4]]>
@@ -177,9 +176,8 @@ define i64 @find_first_eq_live_in(ptr %A, i64 %n, i8 %val) {
 ; CHECK-NEXT:      vp<[[VP6:%[0-9]+]]> = vector-pointer inbounds i8, ir<%gep.A>, ir<1>
 ; CHECK-NEXT:      WIDEN-FF vp<[[VP7:%[0-9]+]]>, vp<[[VP8:%[0-9]+]]> = load vp<[[VP6]]>, vp<[[VP2]]>, ir<%A>, ir<%val>, vp<[[VP5]]>, vp<[[VP0]]>
 ; CHECK-NEXT:      EMIT-SCALAR vp<[[VP9:%[0-9]+]]> = zext vp<[[VP8]]> to i64
-; CHECK-NEXT:      EMIT vp<%ff.mask> = active lane mask ir<0>, vp<[[VP9]]>
 ; CHECK-NEXT:      WIDEN ir<%cmp> = icmp eq vp<[[VP7]]>, ir<%val>
-; CHECK-NEXT:      EMIT vp<[[VP10:%[0-9]+]]> = logical-and vp<%ff.mask>, ir<%cmp>
+; CHECK-NEXT:      WIDEN-INTRINSIC vp<[[VP10:%[0-9]+]]> = call llvm.vp.merge(ir<true>, ir<%cmp>, ir<false>, vp<[[VP8]]>)
 ; CHECK-NEXT:      EMIT vp<[[VP11:%[0-9]+]]> = freeze vp<[[VP10]]>
 ; CHECK-NEXT:      EMIT vp<[[VP12:%[0-9]+]]> = any-of vp<[[VP11]]>
 ; CHECK-NEXT:      EMIT vp<%current.iteration.next> = add nuw vp<[[VP9]]>, vp<[[VP4]]>
@@ -298,21 +296,17 @@ define i32 @i32_induction(ptr %A, ptr %B, i32 %n) {
 ; CHECK-NEXT:      CLONE ir<%gep.A> = getelementptr inbounds ir<%A>, vp<[[VP5]]>
 ; CHECK-NEXT:      vp<[[VP6:%[0-9]+]]> = vector-pointer inbounds i8, ir<%gep.A>, ir<1>
 ; CHECK-NEXT:      WIDEN-FF vp<[[VP7:%[0-9]+]]>, vp<[[VP8:%[0-9]+]]> = load vp<[[VP6]]>, vp<[[VP2]]>, ir<%A>, ir<%B>, vp<[[VP5]]>, vp<[[VP0]]>
-; CHECK-NEXT:      EMIT vp<%ff.mask> = active lane mask ir<0>, vp<[[VP8]]>
 ; CHECK-NEXT:      CLONE ir<%gep.B> = getelementptr inbounds ir<%B>, vp<[[VP5]]>
 ; CHECK-NEXT:      vp<[[VP9:%[0-9]+]]> = vector-pointer inbounds i8, ir<%gep.B>, ir<1>
-; CHECK-NEXT:      WIDEN-FF vp<[[VP10:%[0-9]+]]>, vp<[[VP11:%[0-9]+]]> = load vp<[[VP9]]>, vp<[[VP2]]>, ir<%A>, ir<%B>, vp<[[VP5]]>, vp<[[VP0]]>, vp<%ff.mask>
-; CHECK-NEXT:      EMIT vp<[[VP12:%[0-9]+]]> = icmp ult vp<[[VP11]]>, vp<[[VP8]]>
-; CHECK-NEXT:      EMIT vp<[[VP13:%[0-9]+]]> = select vp<[[VP12]]>, vp<[[VP11]]>, vp<[[VP8]]>
-; CHECK-NEXT:      EMIT vp<%ff.mask>.1 = active lane mask ir<0>, vp<[[VP13]]>
+; CHECK-NEXT:      WIDEN-FF vp<[[VP10:%[0-9]+]]>, vp<[[VP11:%[0-9]+]]> = load vp<[[VP9]]>, vp<[[VP8]]>, vp<[[VP2]]>, ir<%A>, ir<%B>, vp<[[VP5]]>, vp<[[VP0]]>
 ; CHECK-NEXT:      WIDEN ir<%cmp> = icmp ne vp<[[VP7]]>, vp<[[VP10]]>
-; CHECK-NEXT:      EMIT vp<[[VP14:%[0-9]+]]> = logical-and vp<%ff.mask>.1, ir<%cmp>
-; CHECK-NEXT:      EMIT vp<[[VP15:%[0-9]+]]> = freeze vp<[[VP14]]>
-; CHECK-NEXT:      EMIT vp<[[VP16:%[0-9]+]]> = any-of vp<[[VP15]]>
-; CHECK-NEXT:      EMIT vp<%current.iteration.next> = add nuw vp<[[VP13]]>, vp<[[VP4]]>
-; CHECK-NEXT:      EMIT vp<[[VP17:%[0-9]+]]> = add vp<%current.iteration.next>, vp<[[VP0]]>
-; CHECK-NEXT:      EMIT vp<[[VP18:%[0-9]+]]> = icmp uge vp<[[VP17]]>, ir<%n>
-; CHECK-NEXT:      EMIT branch-on-two-conds vp<[[VP16]]>, vp<[[VP18]]>
+; CHECK-NEXT:      WIDEN-INTRINSIC vp<[[VP12:%[0-9]+]]> = call llvm.vp.merge(ir<true>, ir<%cmp>, ir<false>, vp<[[VP11]]>)
+; CHECK-NEXT:      EMIT vp<[[VP13:%[0-9]+]]> = freeze vp<[[VP12]]>
+; CHECK-NEXT:      EMIT vp<[[VP14:%[0-9]+]]> = any-of vp<[[VP13]]>
+; CHECK-NEXT:      EMIT vp<%current.iteration.next> = add nuw vp<[[VP11]]>, vp<[[VP4]]>
+; CHECK-NEXT:      EMIT vp<[[VP15:%[0-9]+]]> = add vp<%current.iteration.next>, vp<[[VP0]]>
+; CHECK-NEXT:      EMIT vp<[[VP16:%[0-9]+]]> = icmp uge vp<[[VP15]]>, ir<%n>
+; CHECK-NEXT:      EMIT branch-on-two-conds vp<[[VP14]]>, vp<[[VP16]]>
 ; CHECK-NEXT:    No successors
 ; CHECK-NEXT:  }
 ; CHECK-NEXT:  Successor(s): vector.early.exit, middle.block
@@ -326,13 +320,13 @@ define i32 @i32_induction(ptr %A, ptr %B, i32 %n) {
 ; CHECK-NEXT:  No successors
 ; CHECK-EMPTY:
 ; CHECK-NEXT:  vector.early.exit:
-; CHECK-NEXT:    EMIT vp<[[VP21:%[0-9]+]]> = first-active-lane vp<[[VP15]]>
-; CHECK-NEXT:    EMIT-SCALAR vp<[[VP22:%[0-9]+]]> = trunc vp<[[VP21]]> to i32
-; CHECK-NEXT:    EMIT vp<[[VP23:%[0-9]+]]> = add vp<[[VP4]]>, vp<[[VP22]]>
+; CHECK-NEXT:    EMIT vp<[[VP19:%[0-9]+]]> = first-active-lane vp<[[VP13]]>
+; CHECK-NEXT:    EMIT-SCALAR vp<[[VP20:%[0-9]+]]> = trunc vp<[[VP19]]> to i32
+; CHECK-NEXT:    EMIT vp<[[VP21:%[0-9]+]]> = add vp<[[VP4]]>, vp<[[VP20]]>
 ; CHECK-NEXT:  Successor(s): ir-bb<early.exit>
 ; CHECK-EMPTY:
 ; CHECK-NEXT:  ir-bb<early.exit>:
-; CHECK-NEXT:    IR   %iv.lcssa = phi i32 [ %iv, %loop.header ] (extra operand: vp<[[VP23]]> from vector.early.exit)
+; CHECK-NEXT:    IR   %iv.lcssa = phi i32 [ %iv, %loop.header ] (extra operand: vp<[[VP21]]> from vector.early.exit)
 ; CHECK-NEXT:  No successors
 ; CHECK-EMPTY:
 ; CHECK-NEXT:  scalar.ph:
@@ -429,23 +423,18 @@ define void @find_first_mismatch_no_live_out(ptr %s1, ptr %s2) {
 ; CHECK-NEXT:      CLONE ir<%arrayidx> = getelementptr ir<%s1>, vp<[[VP5]]>
 ; CHECK-NEXT:      vp<[[VP6:%[0-9]+]]> = vector-pointer i8, ir<%arrayidx>, ir<1>
 ; CHECK-NEXT:      WIDEN-FF vp<[[VP7:%[0-9]+]]>, vp<[[VP8:%[0-9]+]]> = load vp<[[VP6]]>, vp<[[VP2]]>, ir<%s1>, ir<%s2>, vp<[[VP5]]>, vp<[[VP0]]>
-; CHECK-NEXT:      EMIT-SCALAR vp<[[VP9:%[0-9]+]]> = zext vp<[[VP8]]> to i64
-; CHECK-NEXT:      EMIT vp<%ff.mask> = active lane mask ir<0>, vp<[[VP9]]>
 ; CHECK-NEXT:      CLONE ir<%arrayidx4> = getelementptr ir<%s2>, vp<[[VP5]]>
-; CHECK-NEXT:      vp<[[VP10:%[0-9]+]]> = vector-pointer i8, ir<%arrayidx4>, ir<1>
-; CHECK-NEXT:      WIDEN-FF vp<[[VP11:%[0-9]+]]>, vp<[[VP12:%[0-9]+]]> = load vp<[[VP10]]>, vp<[[VP2]]>, ir<%s1>, ir<%s2>, vp<[[VP5]]>, vp<[[VP0]]>, vp<%ff.mask>
-; CHECK-NEXT:      EMIT-SCALAR vp<[[VP13:%[0-9]+]]> = zext vp<[[VP12]]> to i64
-; CHECK-NEXT:      EMIT vp<[[VP14:%[0-9]+]]> = icmp ult vp<[[VP13]]>, vp<[[VP9]]>
-; CHECK-NEXT:      EMIT vp<[[VP15:%[0-9]+]]> = select vp<[[VP14]]>, vp<[[VP13]]>, vp<[[VP9]]>
-; CHECK-NEXT:      EMIT vp<%ff.mask>.1 = active lane mask ir<0>, vp<[[VP15]]>
-; CHECK-NEXT:      WIDEN ir<%cmp15.not> = icmp ne vp<[[VP7]]>, vp<[[VP11]]>
-; CHECK-NEXT:      EMIT vp<[[VP16:%[0-9]+]]> = logical-and vp<%ff.mask>.1, ir<%cmp15.not>
-; CHECK-NEXT:      EMIT vp<[[VP17:%[0-9]+]]> = freeze vp<[[VP16]]>
-; CHECK-NEXT:      EMIT vp<[[VP18:%[0-9]+]]> = any-of vp<[[VP17]]>
-; CHECK-NEXT:      EMIT vp<%current.iteration.next> = add nuw vp<[[VP15]]>, vp<[[VP4]]>
-; CHECK-NEXT:      EMIT vp<[[VP19:%[0-9]+]]> = add vp<%current.iteration.next>, vp<[[VP0]]>
-; CHECK-NEXT:      EMIT vp<[[VP20:%[0-9]+]]> = icmp uge vp<[[VP19]]>, ir<100>
-; CHECK-NEXT:      EMIT branch-on-two-conds vp<[[VP18]]>, vp<[[VP20]]>
+; CHECK-NEXT:      vp<[[VP9:%[0-9]+]]> = vector-pointer i8, ir<%arrayidx4>, ir<1>
+; CHECK-NEXT:      WIDEN-FF vp<[[VP10:%[0-9]+]]>, vp<[[VP11:%[0-9]+]]> = load vp<[[VP9]]>, vp<[[VP8]]>, vp<[[VP2]]>, ir<%s1>, ir<%s2>, vp<[[VP5]]>, vp<[[VP0]]>
+; CHECK-NEXT:      EMIT-SCALAR vp<[[VP12:%[0-9]+]]> = zext vp<[[VP11]]> to i64
+; CHECK-NEXT:      WIDEN ir<%cmp15.not> = icmp ne vp<[[VP7]]>, vp<[[VP10]]>
+; CHECK-NEXT:      WIDEN-INTRINSIC vp<[[VP13:%[0-9]+]]> = call llvm.vp.merge(ir<true>, ir<%cmp15.not>, ir<false>, vp<[[VP11]]>)
+; CHECK-NEXT:      EMIT vp<[[VP14:%[0-9]+]]> = freeze vp<[[VP13]]>
+; CHECK-NEXT:      EMIT vp<[[VP15:%[0-9]+]]> = any-of vp<[[VP14]]>
+; CHECK-NEXT:      EMIT vp<%current.iteration.next> = add nuw vp<[[VP12]]>, vp<[[VP4]]>
+; CHECK-NEXT:      EMIT vp<[[VP16:%[0-9]+]]> = add vp<%current.iteration.next>, vp<[[VP0]]>
+; CHECK-NEXT:      EMIT vp<[[VP17:%[0-9]+]]> = icmp uge vp<[[VP16]]>, ir<100>
+; CHECK-NEXT:      EMIT branch-on-two-conds vp<[[VP15]]>, vp<[[VP17]]>
 ; CHECK-NEXT:    No successors
 ; CHECK-NEXT:  }
 ; CHECK-NEXT:  Successor(s): vector.early.exit, middle.block

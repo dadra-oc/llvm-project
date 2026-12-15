@@ -3353,12 +3353,10 @@ protected:
       : VPRecipeWithIRFlags(SC, Operands, Operands[0]->getScalarType(), FMFs,
                             DL),
         RdxKind(RdxKind), Style(Style) {
-    assert(all_of(Operands,
+    // The EVL operand of EVL reductions, if any, is checked by them.
+    assert(all_of(Operands.take_front(2),
                   [this](VPValue *VPV) {
-                    return VPV->getScalarType() == getScalarType() ||
-                           (isa<VPInstruction>(VPV) &&
-                            cast<VPInstruction>(VPV)->getOpcode() ==
-                                VPInstruction::ExplicitVectorLength);
+                    return VPV->getScalarType() == getScalarType();
                   }) &&
            "all incoming values must have the same type");
     if (CondOp) {
@@ -3469,14 +3467,18 @@ public:
                           {R.getChainOp(), R.getVecOp(), &EVL}, CondOp,
                           getReductionStyle(R.isInLoop(), R.isOrdered(),
                                             R.getVFScaleFactor()),
-                          DL) {}
+                          DL) {
+    assert(EVL.getScalarType()->isIntegerTy(32) && "EVL must be an i32");
+  }
 
   VPReductionEVLRecipe(const RecurKind RdxKind, FastMathFlags FMFs,
                        VPValue *ChainOp, VPValue *VecOp, VPValue *CondOp,
                        VPValue *EVL, ReductionStyle Style,
                        DebugLoc DL = DebugLoc::getUnknown())
       : VPReductionRecipe(VPRecipeBase::VPReductionSC, RdxKind, FMFs, nullptr,
-                          {ChainOp, VecOp, EVL}, CondOp, Style, DL) {}
+                          {ChainOp, VecOp, EVL}, CondOp, Style, DL) {
+    assert(EVL->getScalarType()->isIntegerTy(32) && "EVL must be an i32");
+  }
 
   ~VPReductionEVLRecipe() override = default;
 
