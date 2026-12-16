@@ -1450,13 +1450,15 @@ bool VPlanTransforms::replaceUnsafeLoadsWithSpeculative(
   if (UnsafeLoads.empty())
     return true;
 
-  // Only support primitive element types without padding and with a power-of-2
-  // access size.
-  // TODO: Support pointers and loads with different element types.
+  // Only support primitive and pointer element types without padding and with
+  // a power-of-2 access size.
+  // TODO: Support loads with different element types.
   Type *EltTy = UnsafeLoads.front()->getScalarType();
   uint64_t AccessSize = DL.getTypeAllocSize(EltTy).getFixedValue();
-  if (EltTy->getPrimitiveSizeInBits() != AccessSize * 8 ||
-      !isPowerOf2_64(AccessSize) ||
+  uint64_t SizeInBits = EltTy->isPointerTy()
+                            ? DL.getPointerTypeSizeInBits(EltTy)
+                            : EltTy->getPrimitiveSizeInBits().getFixedValue();
+  if (SizeInBits != AccessSize * 8 || !isPowerOf2_64(AccessSize) ||
       any_of(UnsafeLoads,
              [EltTy](VPInstruction *L) { return L->getScalarType() != EltTy; }))
     return Bail("unsupported element type for speculative loads");

@@ -261,6 +261,69 @@ exit:
   %res = phi i64 [ 0, %latch ], [ %ld, %loop ]
   ret i64 %res
 }
+define i64 @find_first_null_ptr(ptr %p, i64 %n) {
+entry:
+  br label %loop
+
+loop:
+  %iv = phi i64 [ 0, %entry ], [ %iv.next, %latch ]
+  %gep = getelementptr inbounds ptr, ptr %p, i64 %iv
+  %ld = load ptr, ptr %gep, align 8
+  %c = icmp eq ptr %ld, null
+  br i1 %c, label %exit, label %latch
+
+latch:
+  %iv.next = add nuw nsw i64 %iv, 1
+  %cmp = icmp ult i64 %iv.next, %n
+  br i1 %cmp, label %loop, label %exit
+
+exit:
+  %res = phi i64 [ -1, %latch ], [ %iv, %loop ]
+  ret i64 %res
+}
+
+define ptr @loaded_ptr_live_out(ptr %p, ptr %x, i64 %n) {
+entry:
+  br label %loop
+
+loop:
+  %iv = phi i64 [ 0, %entry ], [ %iv.next, %latch ]
+  %gep = getelementptr inbounds ptr, ptr %p, i64 %iv
+  %ld = load ptr, ptr %gep, align 8
+  %c = icmp uge ptr %ld, %x
+  br i1 %c, label %exit, label %latch
+
+latch:
+  %iv.next = add nuw nsw i64 %iv, 1
+  %cmp = icmp ult i64 %iv.next, %n
+  br i1 %cmp, label %loop, label %exit
+
+exit:
+  %res = phi ptr [ null, %latch ], [ %ld, %loop ]
+  ret ptr %res
+}
+
+define i64 @pointer_chasing_not_consecutive(ptr %p, i64 %n) {
+entry:
+  br label %loop
+
+loop:
+  %iv = phi i64 [ 0, %entry ], [ %iv.next, %latch ]
+  %gep = getelementptr inbounds ptr, ptr %p, i64 %iv
+  %ld.ptr = load ptr, ptr %gep, align 8
+  %ld = load i32, ptr %ld.ptr, align 4
+  %c = icmp slt i32 %ld, 0
+  br i1 %c, label %exit, label %latch
+
+latch:
+  %iv.next = add nuw nsw i64 %iv, 1
+  %cmp = icmp ult i64 %iv.next, %n
+  br i1 %cmp, label %loop, label %exit
+
+exit:
+  %res = phi i64 [ -1, %latch ], [ %iv, %loop ]
+  ret i64 %res
+}
 ; CHECK-LABEL: define i64 @find_first_negative(
 ; CHECK-SAME: ptr [[COND:%.*]]) #[[ATTR0:[0-9]+]] {
 ; CHECK-NEXT:  [[ENTRY:.*:]]
@@ -838,6 +901,130 @@ exit:
 ; CHECK-NEXT:    ret i64 [[RES]]
 ;
 ;
+; CHECK-LABEL: define i64 @find_first_null_ptr(
+; CHECK-SAME: ptr [[P:%.*]], i64 [[N:%.*]]) #[[ATTR0]] {
+; CHECK-NEXT:  [[ENTRY:.*]]:
+; CHECK-NEXT:    [[TMP0:%.*]] = call i64 @llvm.umax.i64(i64 [[N]], i64 1)
+; CHECK-NEXT:    [[MIN_ITERS_CHECK:%.*]] = icmp ult i64 [[TMP0]], 4
+; CHECK-NEXT:    br i1 [[MIN_ITERS_CHECK]], label %[[SCALAR_PH:.*]], label %[[VECTOR_PH:.*]]
+; CHECK:       [[VECTOR_PH]]:
+; CHECK-NEXT:    br label %[[VECTOR_BODY:.*]]
+; CHECK:       [[VECTOR_BODY]]:
+; CHECK-NEXT:    [[CURRENT_ITERATION_IV:%.*]] = phi i64 [ 0, %[[VECTOR_PH]] ], [ [[CURRENT_ITERATION_NEXT:%.*]], %[[VECTOR_BODY_INTERIM:.*]] ]
+; CHECK-NEXT:    [[TMP1:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[CURRENT_ITERATION_IV]]
+; CHECK-NEXT:    [[WIDE_LOAD_FF:%.*]] = call { <4 x ptr>, i32 } (ptr, <4 x i1>, i32, ...) @llvm.vp.load.ff.v4p0.p0(ptr align 8 [[TMP1]], <4 x i1> splat (i1 true), i32 4, ptr @speculativeLoadOracle.9, ptr [[P]], i64 [[CURRENT_ITERATION_IV]], i64 4)
+; CHECK-NEXT:    [[WIDE_LOAD_FF_VAL:%.*]] = extractvalue { <4 x ptr>, i32 } [[WIDE_LOAD_FF]], 0
+; CHECK-NEXT:    [[WIDE_LOAD_FF_COUNT:%.*]] = extractvalue { <4 x ptr>, i32 } [[WIDE_LOAD_FF]], 1
+; CHECK-NEXT:    [[TMP2:%.*]] = zext i32 [[WIDE_LOAD_FF_COUNT]] to i64
+; CHECK-NEXT:    [[FF_MASK:%.*]] = call <4 x i1> @llvm.get.active.lane.mask.v4i1.i64(i64 0, i64 [[TMP2]])
+; CHECK-NEXT:    [[TMP3:%.*]] = icmp eq <4 x ptr> [[WIDE_LOAD_FF_VAL]], splat (ptr null)
+; CHECK-NEXT:    [[TMP4:%.*]] = select <4 x i1> [[FF_MASK]], <4 x i1> [[TMP3]], <4 x i1> zeroinitializer
+; CHECK-NEXT:    [[TMP5:%.*]] = freeze <4 x i1> [[TMP4]]
+; CHECK-NEXT:    [[TMP6:%.*]] = call i1 @llvm.vector.reduce.or.v4i1(<4 x i1> [[TMP5]])
+; CHECK-NEXT:    [[CURRENT_ITERATION_NEXT]] = add nuw i64 [[TMP2]], [[CURRENT_ITERATION_IV]]
+; CHECK-NEXT:    [[TMP7:%.*]] = add i64 [[CURRENT_ITERATION_NEXT]], 4
+; CHECK-NEXT:    [[TMP8:%.*]] = icmp uge i64 [[TMP7]], [[TMP0]]
+; CHECK-NEXT:    br i1 [[TMP6]], label %[[VECTOR_EARLY_EXIT:.*]], label %[[VECTOR_BODY_INTERIM]]
+; CHECK:       [[VECTOR_BODY_INTERIM]]:
+; CHECK-NEXT:    br i1 [[TMP8]], label %[[MIDDLE_BLOCK:.*]], label %[[VECTOR_BODY]], !llvm.loop [[LOOP20:![0-9]+]]
+; CHECK:       [[MIDDLE_BLOCK]]:
+; CHECK-NEXT:    [[CMP_N:%.*]] = icmp eq i64 [[TMP0]], [[CURRENT_ITERATION_NEXT]]
+; CHECK-NEXT:    br i1 [[CMP_N]], label %[[EXIT:.*]], label %[[SCALAR_PH]]
+; CHECK:       [[VECTOR_EARLY_EXIT]]:
+; CHECK-NEXT:    [[TMP9:%.*]] = call i64 @llvm.experimental.cttz.elts.i64.v4i1(<4 x i1> [[TMP5]], i1 false)
+; CHECK-NEXT:    [[TMP10:%.*]] = add i64 [[CURRENT_ITERATION_IV]], [[TMP9]]
+; CHECK-NEXT:    br label %[[EXIT]]
+; CHECK:       [[SCALAR_PH]]:
+; CHECK-NEXT:    [[BC_RESUME_VAL:%.*]] = phi i64 [ [[CURRENT_ITERATION_NEXT]], %[[MIDDLE_BLOCK]] ], [ 0, %[[ENTRY]] ]
+; CHECK-NEXT:    br label %[[LOOP:.*]]
+; CHECK:       [[LOOP]]:
+; CHECK-NEXT:    [[IV:%.*]] = phi i64 [ [[BC_RESUME_VAL]], %[[SCALAR_PH]] ], [ [[IV_NEXT:%.*]], %[[LATCH:.*]] ]
+; CHECK-NEXT:    [[GEP:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[IV]]
+; CHECK-NEXT:    [[LD:%.*]] = load ptr, ptr [[GEP]], align 8
+; CHECK-NEXT:    [[C:%.*]] = icmp eq ptr [[LD]], null
+; CHECK-NEXT:    br i1 [[C]], label %[[EXIT]], label %[[LATCH]]
+; CHECK:       [[LATCH]]:
+; CHECK-NEXT:    [[IV_NEXT]] = add nuw nsw i64 [[IV]], 1
+; CHECK-NEXT:    [[CMP:%.*]] = icmp ult i64 [[IV_NEXT]], [[N]]
+; CHECK-NEXT:    br i1 [[CMP]], label %[[LOOP]], label %[[EXIT]], !llvm.loop [[LOOP21:![0-9]+]]
+; CHECK:       [[EXIT]]:
+; CHECK-NEXT:    [[RES:%.*]] = phi i64 [ -1, %[[LATCH]] ], [ [[IV]], %[[LOOP]] ], [ -1, %[[MIDDLE_BLOCK]] ], [ [[TMP10]], %[[VECTOR_EARLY_EXIT]] ]
+; CHECK-NEXT:    ret i64 [[RES]]
+;
+;
+; CHECK-LABEL: define ptr @loaded_ptr_live_out(
+; CHECK-SAME: ptr [[P:%.*]], ptr [[X:%.*]], i64 [[N:%.*]]) #[[ATTR0]] {
+; CHECK-NEXT:  [[ENTRY:.*]]:
+; CHECK-NEXT:    [[TMP0:%.*]] = call i64 @llvm.umax.i64(i64 [[N]], i64 1)
+; CHECK-NEXT:    [[MIN_ITERS_CHECK:%.*]] = icmp ult i64 [[TMP0]], 4
+; CHECK-NEXT:    br i1 [[MIN_ITERS_CHECK]], label %[[SCALAR_PH:.*]], label %[[VECTOR_PH:.*]]
+; CHECK:       [[VECTOR_PH]]:
+; CHECK-NEXT:    [[BROADCAST_SPLATINSERT:%.*]] = insertelement <4 x ptr> poison, ptr [[X]], i64 0
+; CHECK-NEXT:    [[BROADCAST_SPLAT:%.*]] = shufflevector <4 x ptr> [[BROADCAST_SPLATINSERT]], <4 x ptr> poison, <4 x i32> zeroinitializer
+; CHECK-NEXT:    br label %[[VECTOR_BODY:.*]]
+; CHECK:       [[VECTOR_BODY]]:
+; CHECK-NEXT:    [[CURRENT_ITERATION_IV:%.*]] = phi i64 [ 0, %[[VECTOR_PH]] ], [ [[CURRENT_ITERATION_NEXT:%.*]], %[[VECTOR_BODY_INTERIM:.*]] ]
+; CHECK-NEXT:    [[TMP1:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[CURRENT_ITERATION_IV]]
+; CHECK-NEXT:    [[WIDE_LOAD_FF:%.*]] = call { <4 x ptr>, i32 } (ptr, <4 x i1>, i32, ...) @llvm.vp.load.ff.v4p0.p0(ptr align 8 [[TMP1]], <4 x i1> splat (i1 true), i32 4, ptr @speculativeLoadOracle.10, ptr [[P]], ptr [[X]], i64 [[CURRENT_ITERATION_IV]], i64 4)
+; CHECK-NEXT:    [[WIDE_LOAD_FF_VAL:%.*]] = extractvalue { <4 x ptr>, i32 } [[WIDE_LOAD_FF]], 0
+; CHECK-NEXT:    [[WIDE_LOAD_FF_COUNT:%.*]] = extractvalue { <4 x ptr>, i32 } [[WIDE_LOAD_FF]], 1
+; CHECK-NEXT:    [[TMP2:%.*]] = zext i32 [[WIDE_LOAD_FF_COUNT]] to i64
+; CHECK-NEXT:    [[FF_MASK:%.*]] = call <4 x i1> @llvm.get.active.lane.mask.v4i1.i64(i64 0, i64 [[TMP2]])
+; CHECK-NEXT:    [[TMP3:%.*]] = icmp uge <4 x ptr> [[WIDE_LOAD_FF_VAL]], [[BROADCAST_SPLAT]]
+; CHECK-NEXT:    [[TMP4:%.*]] = select <4 x i1> [[FF_MASK]], <4 x i1> [[TMP3]], <4 x i1> zeroinitializer
+; CHECK-NEXT:    [[TMP5:%.*]] = freeze <4 x i1> [[TMP4]]
+; CHECK-NEXT:    [[TMP6:%.*]] = call i1 @llvm.vector.reduce.or.v4i1(<4 x i1> [[TMP5]])
+; CHECK-NEXT:    [[CURRENT_ITERATION_NEXT]] = add nuw i64 [[TMP2]], [[CURRENT_ITERATION_IV]]
+; CHECK-NEXT:    [[TMP7:%.*]] = add i64 [[CURRENT_ITERATION_NEXT]], 4
+; CHECK-NEXT:    [[TMP8:%.*]] = icmp uge i64 [[TMP7]], [[TMP0]]
+; CHECK-NEXT:    br i1 [[TMP6]], label %[[VECTOR_EARLY_EXIT:.*]], label %[[VECTOR_BODY_INTERIM]]
+; CHECK:       [[VECTOR_BODY_INTERIM]]:
+; CHECK-NEXT:    br i1 [[TMP8]], label %[[MIDDLE_BLOCK:.*]], label %[[VECTOR_BODY]], !llvm.loop [[LOOP22:![0-9]+]]
+; CHECK:       [[MIDDLE_BLOCK]]:
+; CHECK-NEXT:    [[CMP_N:%.*]] = icmp eq i64 [[TMP0]], [[CURRENT_ITERATION_NEXT]]
+; CHECK-NEXT:    br i1 [[CMP_N]], label %[[EXIT:.*]], label %[[SCALAR_PH]]
+; CHECK:       [[VECTOR_EARLY_EXIT]]:
+; CHECK-NEXT:    [[FIRST_ACTIVE_LANE:%.*]] = call i64 @llvm.experimental.cttz.elts.i64.v4i1(<4 x i1> [[TMP5]], i1 false)
+; CHECK-NEXT:    [[TMP9:%.*]] = extractelement <4 x ptr> [[WIDE_LOAD_FF_VAL]], i64 [[FIRST_ACTIVE_LANE]]
+; CHECK-NEXT:    br label %[[EXIT]]
+; CHECK:       [[SCALAR_PH]]:
+; CHECK-NEXT:    [[BC_RESUME_VAL:%.*]] = phi i64 [ [[CURRENT_ITERATION_NEXT]], %[[MIDDLE_BLOCK]] ], [ 0, %[[ENTRY]] ]
+; CHECK-NEXT:    br label %[[LOOP:.*]]
+; CHECK:       [[LOOP]]:
+; CHECK-NEXT:    [[IV:%.*]] = phi i64 [ [[BC_RESUME_VAL]], %[[SCALAR_PH]] ], [ [[IV_NEXT:%.*]], %[[LATCH:.*]] ]
+; CHECK-NEXT:    [[GEP:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[IV]]
+; CHECK-NEXT:    [[LD:%.*]] = load ptr, ptr [[GEP]], align 8
+; CHECK-NEXT:    [[C:%.*]] = icmp uge ptr [[LD]], [[X]]
+; CHECK-NEXT:    br i1 [[C]], label %[[EXIT]], label %[[LATCH]]
+; CHECK:       [[LATCH]]:
+; CHECK-NEXT:    [[IV_NEXT]] = add nuw nsw i64 [[IV]], 1
+; CHECK-NEXT:    [[CMP:%.*]] = icmp ult i64 [[IV_NEXT]], [[N]]
+; CHECK-NEXT:    br i1 [[CMP]], label %[[LOOP]], label %[[EXIT]], !llvm.loop [[LOOP23:![0-9]+]]
+; CHECK:       [[EXIT]]:
+; CHECK-NEXT:    [[RES:%.*]] = phi ptr [ null, %[[LATCH]] ], [ [[LD]], %[[LOOP]] ], [ null, %[[MIDDLE_BLOCK]] ], [ [[TMP9]], %[[VECTOR_EARLY_EXIT]] ]
+; CHECK-NEXT:    ret ptr [[RES]]
+;
+;
+; CHECK-LABEL: define i64 @pointer_chasing_not_consecutive(
+; CHECK-SAME: ptr [[P:%.*]], i64 [[N:%.*]]) #[[ATTR0]] {
+; CHECK-NEXT:  [[ENTRY:.*]]:
+; CHECK-NEXT:    br label %[[LOOP:.*]]
+; CHECK:       [[LOOP]]:
+; CHECK-NEXT:    [[IV:%.*]] = phi i64 [ 0, %[[ENTRY]] ], [ [[IV_NEXT:%.*]], %[[LATCH:.*]] ]
+; CHECK-NEXT:    [[GEP:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[IV]]
+; CHECK-NEXT:    [[LD_PTR:%.*]] = load ptr, ptr [[GEP]], align 8
+; CHECK-NEXT:    [[LD:%.*]] = load i32, ptr [[LD_PTR]], align 4
+; CHECK-NEXT:    [[C:%.*]] = icmp slt i32 [[LD]], 0
+; CHECK-NEXT:    br i1 [[C]], label %[[EXIT:.*]], label %[[LATCH]]
+; CHECK:       [[LATCH]]:
+; CHECK-NEXT:    [[IV_NEXT]] = add nuw nsw i64 [[IV]], 1
+; CHECK-NEXT:    [[CMP:%.*]] = icmp ult i64 [[IV_NEXT]], [[N]]
+; CHECK-NEXT:    br i1 [[CMP]], label %[[LOOP]], label %[[EXIT]]
+; CHECK:       [[EXIT]]:
+; CHECK-NEXT:    [[RES:%.*]] = phi i64 [ -1, %[[LATCH]] ], [ [[IV]], %[[LOOP]] ]
+; CHECK-NEXT:    ret i64 [[RES]]
+;
+;
 ; CHECK-LABEL: define internal i64 @speculativeLoadOracle(
 ; CHECK-SAME: ptr [[COND:%.*]], i64 [[IV_START:%.*]], i64 [[VF:%.*]]) #[[ATTR1:[0-9]+]] {
 ; CHECK-NEXT:  [[ORACLE_ENTRY:.*]]:
@@ -1040,6 +1227,50 @@ exit:
 ; CHECK-NEXT:    [[TMP3:%.*]] = load i64, ptr [[TMP2]], align 8
 ; CHECK-NEXT:    [[TMP4:%.*]] = icmp eq i64 [[TMP3]], 0
 ; CHECK-NEXT:    br i1 [[TMP4]], label %[[LATCH]], label %[[ORACLE_EXIT:.*]]
+; CHECK:       [[LATCH]]:
+; CHECK-NEXT:    [[INDEX_NEXT]] = add nuw i64 [[INDEX]], 1
+; CHECK-NEXT:    [[TMP5:%.*]] = icmp eq i64 [[INDEX_NEXT]], [[VF]]
+; CHECK-NEXT:    br i1 [[TMP5]], label %[[ORACLE_EXIT]], label %[[LOOP]]
+; CHECK:       [[ORACLE_EXIT]]:
+; CHECK-NEXT:    [[LANES:%.*]] = add i64 [[INDEX]], 1
+; CHECK-NEXT:    [[BYTES:%.*]] = mul i64 [[LANES]], 8
+; CHECK-NEXT:    ret i64 [[BYTES]]
+;
+;
+; CHECK-LABEL: define internal i64 @speculativeLoadOracle.9(
+; CHECK-SAME: ptr [[P:%.*]], i64 [[IV_START:%.*]], i64 [[VF:%.*]]) #[[ATTR1]] {
+; CHECK-NEXT:  [[ORACLE_ENTRY:.*]]:
+; CHECK-NEXT:    br label %[[LOOP:.*]]
+; CHECK:       [[LOOP]]:
+; CHECK-NEXT:    [[INDEX:%.*]] = phi i64 [ 0, %[[ORACLE_ENTRY]] ], [ [[INDEX_NEXT:%.*]], %[[LATCH:.*]] ]
+; CHECK-NEXT:    [[TMP0:%.*]] = mul i64 [[INDEX]], 1
+; CHECK-NEXT:    [[TMP1:%.*]] = add i64 [[IV_START]], [[TMP0]]
+; CHECK-NEXT:    [[TMP2:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[TMP1]]
+; CHECK-NEXT:    [[TMP3:%.*]] = load ptr, ptr [[TMP2]], align 8
+; CHECK-NEXT:    [[TMP4:%.*]] = icmp eq ptr [[TMP3]], null
+; CHECK-NEXT:    br i1 [[TMP4]], label %[[ORACLE_EXIT:.*]], label %[[LATCH]]
+; CHECK:       [[LATCH]]:
+; CHECK-NEXT:    [[INDEX_NEXT]] = add nuw i64 [[INDEX]], 1
+; CHECK-NEXT:    [[TMP5:%.*]] = icmp eq i64 [[INDEX_NEXT]], [[VF]]
+; CHECK-NEXT:    br i1 [[TMP5]], label %[[ORACLE_EXIT]], label %[[LOOP]]
+; CHECK:       [[ORACLE_EXIT]]:
+; CHECK-NEXT:    [[LANES:%.*]] = add i64 [[INDEX]], 1
+; CHECK-NEXT:    [[BYTES:%.*]] = mul i64 [[LANES]], 8
+; CHECK-NEXT:    ret i64 [[BYTES]]
+;
+;
+; CHECK-LABEL: define internal i64 @speculativeLoadOracle.10(
+; CHECK-SAME: ptr [[P:%.*]], ptr [[X:%.*]], i64 [[IV_START:%.*]], i64 [[VF:%.*]]) #[[ATTR1]] {
+; CHECK-NEXT:  [[ORACLE_ENTRY:.*]]:
+; CHECK-NEXT:    br label %[[LOOP:.*]]
+; CHECK:       [[LOOP]]:
+; CHECK-NEXT:    [[INDEX:%.*]] = phi i64 [ 0, %[[ORACLE_ENTRY]] ], [ [[INDEX_NEXT:%.*]], %[[LATCH:.*]] ]
+; CHECK-NEXT:    [[TMP0:%.*]] = mul i64 [[INDEX]], 1
+; CHECK-NEXT:    [[TMP1:%.*]] = add i64 [[IV_START]], [[TMP0]]
+; CHECK-NEXT:    [[TMP2:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[TMP1]]
+; CHECK-NEXT:    [[TMP3:%.*]] = load ptr, ptr [[TMP2]], align 8
+; CHECK-NEXT:    [[TMP4:%.*]] = icmp uge ptr [[TMP3]], [[X]]
+; CHECK-NEXT:    br i1 [[TMP4]], label %[[ORACLE_EXIT:.*]], label %[[LATCH]]
 ; CHECK:       [[LATCH]]:
 ; CHECK-NEXT:    [[INDEX_NEXT]] = add nuw i64 [[INDEX]], 1
 ; CHECK-NEXT:    [[TMP5:%.*]] = icmp eq i64 [[INDEX_NEXT]], [[VF]]
@@ -1557,6 +1788,104 @@ exit:
 ; TF-NEXT:    ret i64 [[RES]]
 ;
 ;
+; TF-LABEL: define i64 @find_first_null_ptr(
+; TF-SAME: ptr [[P:%.*]], i64 [[N:%.*]]) #[[ATTR0]] {
+; TF-NEXT:  [[ENTRY:.*:]]
+; TF-NEXT:    [[TMP0:%.*]] = call i64 @llvm.umax.i64(i64 [[N]], i64 1)
+; TF-NEXT:    br label %[[VECTOR_PH:.*]]
+; TF:       [[VECTOR_PH]]:
+; TF-NEXT:    br label %[[VECTOR_BODY:.*]]
+; TF:       [[VECTOR_BODY]]:
+; TF-NEXT:    [[CURRENT_ITERATION_IV:%.*]] = phi i64 [ 0, %[[VECTOR_PH]] ], [ [[CURRENT_ITERATION_NEXT:%.*]], %[[VECTOR_BODY_INTERIM:.*]] ]
+; TF-NEXT:    [[ACTIVE_LANE_MASK:%.*]] = call <4 x i1> @llvm.get.active.lane.mask.v4i1.i64(i64 [[CURRENT_ITERATION_IV]], i64 [[TMP0]])
+; TF-NEXT:    [[TMP1:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[CURRENT_ITERATION_IV]]
+; TF-NEXT:    [[WIDE_LOAD_FF:%.*]] = call { <4 x ptr>, i32 } (ptr, <4 x i1>, i32, ...) @llvm.vp.load.ff.v4p0.p0(ptr align 8 [[TMP1]], <4 x i1> [[ACTIVE_LANE_MASK]], i32 4, ptr @speculativeLoadOracle.9, ptr [[P]], i64 [[CURRENT_ITERATION_IV]], i64 4)
+; TF-NEXT:    [[WIDE_LOAD_FF_VAL:%.*]] = extractvalue { <4 x ptr>, i32 } [[WIDE_LOAD_FF]], 0
+; TF-NEXT:    [[WIDE_LOAD_FF_COUNT:%.*]] = extractvalue { <4 x ptr>, i32 } [[WIDE_LOAD_FF]], 1
+; TF-NEXT:    [[TMP2:%.*]] = zext i32 [[WIDE_LOAD_FF_COUNT]] to i64
+; TF-NEXT:    [[FF_MASK:%.*]] = call <4 x i1> @llvm.get.active.lane.mask.v4i1.i64(i64 0, i64 [[TMP2]])
+; TF-NEXT:    [[TMP3:%.*]] = icmp eq <4 x ptr> [[WIDE_LOAD_FF_VAL]], splat (ptr null)
+; TF-NEXT:    [[TMP4:%.*]] = select <4 x i1> [[FF_MASK]], <4 x i1> [[TMP3]], <4 x i1> zeroinitializer
+; TF-NEXT:    [[TMP5:%.*]] = freeze <4 x i1> [[TMP4]]
+; TF-NEXT:    [[TMP6:%.*]] = select <4 x i1> [[ACTIVE_LANE_MASK]], <4 x i1> [[TMP5]], <4 x i1> zeroinitializer
+; TF-NEXT:    [[TMP7:%.*]] = select <4 x i1> [[FF_MASK]], <4 x i1> [[TMP6]], <4 x i1> zeroinitializer
+; TF-NEXT:    [[TMP8:%.*]] = call i1 @llvm.vector.reduce.or.v4i1(<4 x i1> [[TMP7]])
+; TF-NEXT:    [[CURRENT_ITERATION_NEXT]] = add i64 [[TMP2]], [[CURRENT_ITERATION_IV]]
+; TF-NEXT:    [[TMP9:%.*]] = icmp uge i64 [[CURRENT_ITERATION_NEXT]], [[TMP0]]
+; TF-NEXT:    br i1 [[TMP8]], label %[[VECTOR_EARLY_EXIT:.*]], label %[[VECTOR_BODY_INTERIM]]
+; TF:       [[VECTOR_BODY_INTERIM]]:
+; TF-NEXT:    br i1 [[TMP9]], label %[[MIDDLE_BLOCK:.*]], label %[[VECTOR_BODY]], !llvm.loop [[LOOP15:![0-9]+]]
+; TF:       [[MIDDLE_BLOCK]]:
+; TF-NEXT:    br label %[[EXIT:.*]]
+; TF:       [[VECTOR_EARLY_EXIT]]:
+; TF-NEXT:    [[TMP10:%.*]] = call i64 @llvm.experimental.cttz.elts.i64.v4i1(<4 x i1> [[TMP7]], i1 false)
+; TF-NEXT:    [[TMP11:%.*]] = add i64 [[CURRENT_ITERATION_IV]], [[TMP10]]
+; TF-NEXT:    br label %[[EXIT]]
+; TF:       [[EXIT]]:
+; TF-NEXT:    [[RES:%.*]] = phi i64 [ -1, %[[MIDDLE_BLOCK]] ], [ [[TMP11]], %[[VECTOR_EARLY_EXIT]] ]
+; TF-NEXT:    ret i64 [[RES]]
+;
+;
+; TF-LABEL: define ptr @loaded_ptr_live_out(
+; TF-SAME: ptr [[P:%.*]], ptr [[X:%.*]], i64 [[N:%.*]]) #[[ATTR0]] {
+; TF-NEXT:  [[ENTRY:.*:]]
+; TF-NEXT:    [[TMP0:%.*]] = call i64 @llvm.umax.i64(i64 [[N]], i64 1)
+; TF-NEXT:    br label %[[VECTOR_PH:.*]]
+; TF:       [[VECTOR_PH]]:
+; TF-NEXT:    [[BROADCAST_SPLATINSERT:%.*]] = insertelement <4 x ptr> poison, ptr [[X]], i64 0
+; TF-NEXT:    [[BROADCAST_SPLAT:%.*]] = shufflevector <4 x ptr> [[BROADCAST_SPLATINSERT]], <4 x ptr> poison, <4 x i32> zeroinitializer
+; TF-NEXT:    br label %[[VECTOR_BODY:.*]]
+; TF:       [[VECTOR_BODY]]:
+; TF-NEXT:    [[CURRENT_ITERATION_IV:%.*]] = phi i64 [ 0, %[[VECTOR_PH]] ], [ [[CURRENT_ITERATION_NEXT:%.*]], %[[VECTOR_BODY_INTERIM:.*]] ]
+; TF-NEXT:    [[ACTIVE_LANE_MASK:%.*]] = call <4 x i1> @llvm.get.active.lane.mask.v4i1.i64(i64 [[CURRENT_ITERATION_IV]], i64 [[TMP0]])
+; TF-NEXT:    [[TMP1:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[CURRENT_ITERATION_IV]]
+; TF-NEXT:    [[WIDE_LOAD_FF:%.*]] = call { <4 x ptr>, i32 } (ptr, <4 x i1>, i32, ...) @llvm.vp.load.ff.v4p0.p0(ptr align 8 [[TMP1]], <4 x i1> [[ACTIVE_LANE_MASK]], i32 4, ptr @speculativeLoadOracle.10, ptr [[P]], ptr [[X]], i64 [[CURRENT_ITERATION_IV]], i64 4)
+; TF-NEXT:    [[WIDE_LOAD_FF_VAL:%.*]] = extractvalue { <4 x ptr>, i32 } [[WIDE_LOAD_FF]], 0
+; TF-NEXT:    [[WIDE_LOAD_FF_COUNT:%.*]] = extractvalue { <4 x ptr>, i32 } [[WIDE_LOAD_FF]], 1
+; TF-NEXT:    [[TMP2:%.*]] = zext i32 [[WIDE_LOAD_FF_COUNT]] to i64
+; TF-NEXT:    [[FF_MASK:%.*]] = call <4 x i1> @llvm.get.active.lane.mask.v4i1.i64(i64 0, i64 [[TMP2]])
+; TF-NEXT:    [[TMP3:%.*]] = icmp uge <4 x ptr> [[WIDE_LOAD_FF_VAL]], [[BROADCAST_SPLAT]]
+; TF-NEXT:    [[TMP4:%.*]] = select <4 x i1> [[FF_MASK]], <4 x i1> [[TMP3]], <4 x i1> zeroinitializer
+; TF-NEXT:    [[TMP5:%.*]] = freeze <4 x i1> [[TMP4]]
+; TF-NEXT:    [[TMP6:%.*]] = select <4 x i1> [[ACTIVE_LANE_MASK]], <4 x i1> [[TMP5]], <4 x i1> zeroinitializer
+; TF-NEXT:    [[TMP7:%.*]] = select <4 x i1> [[FF_MASK]], <4 x i1> [[TMP6]], <4 x i1> zeroinitializer
+; TF-NEXT:    [[TMP8:%.*]] = call i1 @llvm.vector.reduce.or.v4i1(<4 x i1> [[TMP7]])
+; TF-NEXT:    [[CURRENT_ITERATION_NEXT]] = add i64 [[TMP2]], [[CURRENT_ITERATION_IV]]
+; TF-NEXT:    [[TMP9:%.*]] = icmp uge i64 [[CURRENT_ITERATION_NEXT]], [[TMP0]]
+; TF-NEXT:    br i1 [[TMP8]], label %[[VECTOR_EARLY_EXIT:.*]], label %[[VECTOR_BODY_INTERIM]]
+; TF:       [[VECTOR_BODY_INTERIM]]:
+; TF-NEXT:    br i1 [[TMP9]], label %[[MIDDLE_BLOCK:.*]], label %[[VECTOR_BODY]], !llvm.loop [[LOOP16:![0-9]+]]
+; TF:       [[MIDDLE_BLOCK]]:
+; TF-NEXT:    br label %[[EXIT:.*]]
+; TF:       [[VECTOR_EARLY_EXIT]]:
+; TF-NEXT:    [[FIRST_ACTIVE_LANE:%.*]] = call i64 @llvm.experimental.cttz.elts.i64.v4i1(<4 x i1> [[TMP7]], i1 false)
+; TF-NEXT:    [[TMP10:%.*]] = extractelement <4 x ptr> [[WIDE_LOAD_FF_VAL]], i64 [[FIRST_ACTIVE_LANE]]
+; TF-NEXT:    br label %[[EXIT]]
+; TF:       [[EXIT]]:
+; TF-NEXT:    [[RES:%.*]] = phi ptr [ null, %[[MIDDLE_BLOCK]] ], [ [[TMP10]], %[[VECTOR_EARLY_EXIT]] ]
+; TF-NEXT:    ret ptr [[RES]]
+;
+;
+; TF-LABEL: define i64 @pointer_chasing_not_consecutive(
+; TF-SAME: ptr [[P:%.*]], i64 [[N:%.*]]) #[[ATTR0]] {
+; TF-NEXT:  [[ENTRY:.*]]:
+; TF-NEXT:    br label %[[LOOP:.*]]
+; TF:       [[LOOP]]:
+; TF-NEXT:    [[IV:%.*]] = phi i64 [ 0, %[[ENTRY]] ], [ [[IV_NEXT:%.*]], %[[LATCH:.*]] ]
+; TF-NEXT:    [[GEP:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[IV]]
+; TF-NEXT:    [[LD_PTR:%.*]] = load ptr, ptr [[GEP]], align 8
+; TF-NEXT:    [[LD:%.*]] = load i32, ptr [[LD_PTR]], align 4
+; TF-NEXT:    [[C:%.*]] = icmp slt i32 [[LD]], 0
+; TF-NEXT:    br i1 [[C]], label %[[EXIT:.*]], label %[[LATCH]]
+; TF:       [[LATCH]]:
+; TF-NEXT:    [[IV_NEXT]] = add nuw nsw i64 [[IV]], 1
+; TF-NEXT:    [[CMP:%.*]] = icmp ult i64 [[IV_NEXT]], [[N]]
+; TF-NEXT:    br i1 [[CMP]], label %[[LOOP]], label %[[EXIT]]
+; TF:       [[EXIT]]:
+; TF-NEXT:    [[RES:%.*]] = phi i64 [ -1, %[[LATCH]] ], [ [[IV]], %[[LOOP]] ]
+; TF-NEXT:    ret i64 [[RES]]
+;
+;
 ; TF-LABEL: define internal i64 @speculativeLoadOracle(
 ; TF-SAME: ptr [[COND:%.*]], i64 [[IV_START:%.*]], i64 [[VF:%.*]]) #[[ATTR1:[0-9]+]] {
 ; TF-NEXT:  [[ORACLE_ENTRY:.*]]:
@@ -1763,6 +2092,50 @@ exit:
 ; TF-NEXT:    [[INDEX_NEXT]] = add nuw i64 [[INDEX]], 1
 ; TF-NEXT:    [[TMP6:%.*]] = icmp eq i64 [[INDEX_NEXT]], [[VF]]
 ; TF-NEXT:    br i1 [[TMP6]], label %[[ORACLE_EXIT]], label %[[LOOP]]
+; TF:       [[ORACLE_EXIT]]:
+; TF-NEXT:    [[LANES:%.*]] = add i64 [[INDEX]], 1
+; TF-NEXT:    [[BYTES:%.*]] = mul i64 [[LANES]], 8
+; TF-NEXT:    ret i64 [[BYTES]]
+;
+;
+; TF-LABEL: define internal i64 @speculativeLoadOracle.9(
+; TF-SAME: ptr [[P:%.*]], i64 [[IV_START:%.*]], i64 [[VF:%.*]]) #[[ATTR1]] {
+; TF-NEXT:  [[ORACLE_ENTRY:.*]]:
+; TF-NEXT:    br label %[[LOOP:.*]]
+; TF:       [[LOOP]]:
+; TF-NEXT:    [[INDEX:%.*]] = phi i64 [ 0, %[[ORACLE_ENTRY]] ], [ [[INDEX_NEXT:%.*]], %[[LATCH:.*]] ]
+; TF-NEXT:    [[TMP0:%.*]] = mul i64 [[INDEX]], 1
+; TF-NEXT:    [[TMP1:%.*]] = add i64 [[IV_START]], [[TMP0]]
+; TF-NEXT:    [[TMP2:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[TMP1]]
+; TF-NEXT:    [[TMP3:%.*]] = load ptr, ptr [[TMP2]], align 8
+; TF-NEXT:    [[TMP4:%.*]] = icmp eq ptr [[TMP3]], null
+; TF-NEXT:    br i1 [[TMP4]], label %[[ORACLE_EXIT:.*]], label %[[LATCH]]
+; TF:       [[LATCH]]:
+; TF-NEXT:    [[INDEX_NEXT]] = add nuw i64 [[INDEX]], 1
+; TF-NEXT:    [[TMP5:%.*]] = icmp eq i64 [[INDEX_NEXT]], [[VF]]
+; TF-NEXT:    br i1 [[TMP5]], label %[[ORACLE_EXIT]], label %[[LOOP]]
+; TF:       [[ORACLE_EXIT]]:
+; TF-NEXT:    [[LANES:%.*]] = add i64 [[INDEX]], 1
+; TF-NEXT:    [[BYTES:%.*]] = mul i64 [[LANES]], 8
+; TF-NEXT:    ret i64 [[BYTES]]
+;
+;
+; TF-LABEL: define internal i64 @speculativeLoadOracle.10(
+; TF-SAME: ptr [[P:%.*]], ptr [[X:%.*]], i64 [[IV_START:%.*]], i64 [[VF:%.*]]) #[[ATTR1]] {
+; TF-NEXT:  [[ORACLE_ENTRY:.*]]:
+; TF-NEXT:    br label %[[LOOP:.*]]
+; TF:       [[LOOP]]:
+; TF-NEXT:    [[INDEX:%.*]] = phi i64 [ 0, %[[ORACLE_ENTRY]] ], [ [[INDEX_NEXT:%.*]], %[[LATCH:.*]] ]
+; TF-NEXT:    [[TMP0:%.*]] = mul i64 [[INDEX]], 1
+; TF-NEXT:    [[TMP1:%.*]] = add i64 [[IV_START]], [[TMP0]]
+; TF-NEXT:    [[TMP2:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[TMP1]]
+; TF-NEXT:    [[TMP3:%.*]] = load ptr, ptr [[TMP2]], align 8
+; TF-NEXT:    [[TMP4:%.*]] = icmp uge ptr [[TMP3]], [[X]]
+; TF-NEXT:    br i1 [[TMP4]], label %[[ORACLE_EXIT:.*]], label %[[LATCH]]
+; TF:       [[LATCH]]:
+; TF-NEXT:    [[INDEX_NEXT]] = add nuw i64 [[INDEX]], 1
+; TF-NEXT:    [[TMP5:%.*]] = icmp eq i64 [[INDEX_NEXT]], [[VF]]
+; TF-NEXT:    br i1 [[TMP5]], label %[[ORACLE_EXIT]], label %[[LOOP]]
 ; TF:       [[ORACLE_EXIT]]:
 ; TF-NEXT:    [[LANES:%.*]] = add i64 [[INDEX]], 1
 ; TF-NEXT:    [[BYTES:%.*]] = mul i64 [[LANES]], 8
@@ -2227,6 +2600,64 @@ exit:
 ; EVL-NEXT:    ret i64 [[RES]]
 ;
 ;
+; EVL-LABEL: define i64 @find_first_null_ptr(
+; EVL-SAME: ptr [[P:%.*]], i64 [[N:%.*]]) #[[ATTR0]] {
+; EVL-NEXT:  [[ENTRY:.*]]:
+; EVL-NEXT:    br label %[[LOOP:.*]]
+; EVL:       [[LOOP]]:
+; EVL-NEXT:    [[IV:%.*]] = phi i64 [ 0, %[[ENTRY]] ], [ [[IV_NEXT:%.*]], %[[LATCH:.*]] ]
+; EVL-NEXT:    [[GEP:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[IV]]
+; EVL-NEXT:    [[LD:%.*]] = load ptr, ptr [[GEP]], align 8
+; EVL-NEXT:    [[C:%.*]] = icmp eq ptr [[LD]], null
+; EVL-NEXT:    br i1 [[C]], label %[[EXIT:.*]], label %[[LATCH]]
+; EVL:       [[LATCH]]:
+; EVL-NEXT:    [[IV_NEXT]] = add nuw nsw i64 [[IV]], 1
+; EVL-NEXT:    [[CMP:%.*]] = icmp ult i64 [[IV_NEXT]], [[N]]
+; EVL-NEXT:    br i1 [[CMP]], label %[[LOOP]], label %[[EXIT]]
+; EVL:       [[EXIT]]:
+; EVL-NEXT:    [[RES:%.*]] = phi i64 [ -1, %[[LATCH]] ], [ [[IV]], %[[LOOP]] ]
+; EVL-NEXT:    ret i64 [[RES]]
+;
+;
+; EVL-LABEL: define ptr @loaded_ptr_live_out(
+; EVL-SAME: ptr [[P:%.*]], ptr [[X:%.*]], i64 [[N:%.*]]) #[[ATTR0]] {
+; EVL-NEXT:  [[ENTRY:.*]]:
+; EVL-NEXT:    br label %[[LOOP:.*]]
+; EVL:       [[LOOP]]:
+; EVL-NEXT:    [[IV:%.*]] = phi i64 [ 0, %[[ENTRY]] ], [ [[IV_NEXT:%.*]], %[[LATCH:.*]] ]
+; EVL-NEXT:    [[GEP:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[IV]]
+; EVL-NEXT:    [[LD:%.*]] = load ptr, ptr [[GEP]], align 8
+; EVL-NEXT:    [[C:%.*]] = icmp uge ptr [[LD]], [[X]]
+; EVL-NEXT:    br i1 [[C]], label %[[EXIT:.*]], label %[[LATCH]]
+; EVL:       [[LATCH]]:
+; EVL-NEXT:    [[IV_NEXT]] = add nuw nsw i64 [[IV]], 1
+; EVL-NEXT:    [[CMP:%.*]] = icmp ult i64 [[IV_NEXT]], [[N]]
+; EVL-NEXT:    br i1 [[CMP]], label %[[LOOP]], label %[[EXIT]]
+; EVL:       [[EXIT]]:
+; EVL-NEXT:    [[RES:%.*]] = phi ptr [ null, %[[LATCH]] ], [ [[LD]], %[[LOOP]] ]
+; EVL-NEXT:    ret ptr [[RES]]
+;
+;
+; EVL-LABEL: define i64 @pointer_chasing_not_consecutive(
+; EVL-SAME: ptr [[P:%.*]], i64 [[N:%.*]]) #[[ATTR0]] {
+; EVL-NEXT:  [[ENTRY:.*]]:
+; EVL-NEXT:    br label %[[LOOP:.*]]
+; EVL:       [[LOOP]]:
+; EVL-NEXT:    [[IV:%.*]] = phi i64 [ 0, %[[ENTRY]] ], [ [[IV_NEXT:%.*]], %[[LATCH:.*]] ]
+; EVL-NEXT:    [[GEP:%.*]] = getelementptr inbounds ptr, ptr [[P]], i64 [[IV]]
+; EVL-NEXT:    [[LD_PTR:%.*]] = load ptr, ptr [[GEP]], align 8
+; EVL-NEXT:    [[LD:%.*]] = load i32, ptr [[LD_PTR]], align 4
+; EVL-NEXT:    [[C:%.*]] = icmp slt i32 [[LD]], 0
+; EVL-NEXT:    br i1 [[C]], label %[[EXIT:.*]], label %[[LATCH]]
+; EVL:       [[LATCH]]:
+; EVL-NEXT:    [[IV_NEXT]] = add nuw nsw i64 [[IV]], 1
+; EVL-NEXT:    [[CMP:%.*]] = icmp ult i64 [[IV_NEXT]], [[N]]
+; EVL-NEXT:    br i1 [[CMP]], label %[[LOOP]], label %[[EXIT]]
+; EVL:       [[EXIT]]:
+; EVL-NEXT:    [[RES:%.*]] = phi i64 [ -1, %[[LATCH]] ], [ [[IV]], %[[LOOP]] ]
+; EVL-NEXT:    ret i64 [[RES]]
+;
+;
 ; EVL-LABEL: define internal i64 @speculativeLoadOracle(
 ; EVL-SAME: ptr [[COND:%.*]], i64 [[IV_START:%.*]], i64 [[VF:%.*]]) #[[ATTR2:[0-9]+]] {
 ; EVL-NEXT:  [[ORACLE_ENTRY:.*]]:
@@ -2458,6 +2889,10 @@ exit:
 ; CHECK: [[LOOP17]] = distinct !{[[LOOP17]], [[META2]], [[META1]]}
 ; CHECK: [[LOOP18]] = distinct !{[[LOOP18]], [[META1]], [[META2]]}
 ; CHECK: [[LOOP19]] = distinct !{[[LOOP19]], [[META2]], [[META1]]}
+; CHECK: [[LOOP20]] = distinct !{[[LOOP20]], [[META1]], [[META2]]}
+; CHECK: [[LOOP21]] = distinct !{[[LOOP21]], [[META2]], [[META1]]}
+; CHECK: [[LOOP22]] = distinct !{[[LOOP22]], [[META1]], [[META2]]}
+; CHECK: [[LOOP23]] = distinct !{[[LOOP23]], [[META2]], [[META1]]}
 ;.
 ; TF: [[LOOP0]] = distinct !{[[LOOP0]], [[META1:![0-9]+]], [[META2:![0-9]+]]}
 ; TF: [[META1]] = !{!"llvm.loop.isvectorized", i32 1}
@@ -2474,6 +2909,8 @@ exit:
 ; TF: [[LOOP12]] = distinct !{[[LOOP12]], [[META1]], [[META2]]}
 ; TF: [[LOOP13]] = distinct !{[[LOOP13]], [[META1]], [[META2]]}
 ; TF: [[LOOP14]] = distinct !{[[LOOP14]], [[META1]], [[META2]]}
+; TF: [[LOOP15]] = distinct !{[[LOOP15]], [[META1]], [[META2]]}
+; TF: [[LOOP16]] = distinct !{[[LOOP16]], [[META1]], [[META2]]}
 ;.
 ; EVL: [[LOOP0]] = distinct !{[[LOOP0]], [[META1:![0-9]+]], [[META2:![0-9]+]]}
 ; EVL: [[META1]] = !{!"llvm.loop.isvectorized", i32 1}
