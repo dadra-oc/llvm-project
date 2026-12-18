@@ -802,6 +802,13 @@ Value *VPInstruction::generate(VPTransformState &State,
       applyFlags(*I);
     return Res;
   }
+  if (Instruction::isUnaryOp(getOpcode())) {
+    Value *A = State.get(getOperand(0), GenerateSingleScalar);
+    auto *Res = Builder.CreateUnOp((Instruction::UnaryOps)getOpcode(), A, Name);
+    if (auto *I = dyn_cast<Instruction>(Res))
+      applyFlags(*I);
+    return Res;
+  }
   if (Instruction::isCast(getOpcode())) {
     Value *Op = State.get(getOperand(0), VPLane(0));
     Value *Res = State.Builder.CreateCast(Instruction::CastOps(getOpcode()), Op,
@@ -3900,6 +3907,10 @@ void VPSpeculativeLoadOracleRecipe::execute(VPTransformState &State) {
         Attribute::NoSync, Attribute::MustProgress, Attribute::WillReturn})
     OracleFn->addFnAttr(Kind);
   OracleFn->addFnAttr("oracle-function");
+  // Compute FP operations with the same denormal handling as the vector loop.
+  Function *F = State.Builder.GetInsertBlock()->getParent();
+  if (Attribute A = F->getFnAttribute(Attribute::DenormalFPEnv); A.isValid())
+    OracleFn->addFnAttr(A);
 
   BasicBlock *EntryBB = BasicBlock::Create(Ctx, "oracle.entry", OracleFn);
   IRBuilder<> OracleBuilder(EntryBB);

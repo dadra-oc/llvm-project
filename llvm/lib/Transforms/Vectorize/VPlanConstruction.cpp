@@ -1296,7 +1296,7 @@ buildOraclePlan(VPlan &Plan, uint64_t AccessSize) {
   DenseMap<VPValue *, VPValue *> Old2NewVPValues;
   for (VPIRValue *LiveIn : Plan.getLiveIns()) {
     Value *V = LiveIn->getValue();
-    Old2NewVPValues[LiveIn] = isa<ConstantData>(V)
+    Old2NewVPValues[LiveIn] = isa<ConstantData, Function>(V)
                                   ? OraclePlan->getOrAddLiveIn(LiveIn)
                                   : CreateArg(LiveIn, V->getName());
   }
@@ -1324,8 +1324,9 @@ buildOraclePlan(VPlan &Plan, uint64_t AccessSize) {
       if (VPI->getOpcode() == Instruction::Store)
         continue;
       VPSingleDefRecipe *NewR =
-          is_contained({Instruction::Load, Instruction::GetElementPtr},
-                       VPI->getOpcode())
+          is_contained<unsigned>({Instruction::Load, Instruction::GetElementPtr,
+                                  Instruction::Call},
+                                 VPI->getOpcode())
               ? VPBuilder::createSingleScalarOp(
                     VPI->getOpcode(), VPI->operands(), /*Mask=*/nullptr, *VPI,
                     *VPI, VPI->getDebugLoc(), VPI->getScalarType(),
@@ -1483,23 +1484,48 @@ bool VPlanTransforms::replaceUnsafeLoadsWithSpeculative(
         return Bail("conditionally executed unsafe load");
   }
 
-  // TODO: Extend oracle logic to support remaining recipes. Freeze and FP
-  // operations may yield different results in the oracle and the vector loop.
+  // TODO: Extend oracle logic to support remaining recipes. Freeze may yield
+  // different results in the oracle and the vector loop.
   auto CanReplay = [&Opts](const VPRecipeBase &R) {
     if (auto *IV = dyn_cast<VPWidenIntOrFpInductionRecipe>(&R))
       return IV->getScalarType()->isIntegerTy() &&
              isa<VPIRValue>(IV->getStepValue());
     auto *VPI = dyn_cast<VPInstruction>(&R);
-    if (!VPI || VPI->hasFastMathFlags())
+    if (!VPI)
+      return false;
+    // FP operations compute the same values in the oracle and the vector loop,
+    // unless their flags allow them to be computed differently.
+    FastMathFlags FMF = VPI->getFastMathFlagsOrNone();
+    if (FMF.allowReassoc() || FMF.allowContract() || FMF.allowReciprocal() ||
+        FMF.approxFunc() || FMF.noSignedZeros())
       return false;
     unsigned Opc = VPI->getOpcode();
     if (Opc == Instruction::Store)
       return Opts.enable_early_exit_vectorization_with_first_faulting_loads;
-    return Instruction::isBinaryOp(Opc) || Instruction::isCast(Opc) ||
+    // Only replay intrinsics computing the same values in the oracle and the
+    // vector loop.
+    if (Opc == Instruction::Call)
+      return is_contained<Intrinsic::ID>(
+          {Intrinsic::fabs, Intrinsic::copysign, Intrinsic::sqrt,
+           Intrinsic::fma, Intrinsic::minimum, Intrinsic::maximum,
+           Intrinsic::abs, Intrinsic::smin, Intrinsic::smax, Intrinsic::umin,
+           Intrinsic::umax},
+          vputils::getIntrinsicID(VPI));
+    // The payload of a NaN computed by an FP operation is not specified, so
+    // only bitcast FP values that are not computed in the loop.
+    if (Opc == Instruction::BitCast) {
+      VPValue *Src = VPI->getOperand(0);
+      if (Src->getScalarType()->isFPOrFPVectorTy() && !isa<VPIRValue>(Src) &&
+          !match(Src, m_VPInstruction<Instruction::Load>()))
+        return false;
+    }
+    return Instruction::isBinaryOp(Opc) || Instruction::isUnaryOp(Opc) ||
+           Instruction::isCast(Opc) ||
            is_contained<unsigned>(
                {Instruction::GetElementPtr, Instruction::ICmp,
-                Instruction::Load, Instruction::PHI, Instruction::Select,
-                VPInstruction::BranchOnCond, VPInstruction::Not},
+                Instruction::FCmp, Instruction::Load, Instruction::PHI,
+                Instruction::Select, VPInstruction::BranchOnCond,
+                VPInstruction::Not},
                Opc);
   };
   if (!all_of(LoopBody,
